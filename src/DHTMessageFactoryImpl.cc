@@ -114,6 +114,19 @@ const String* getString(const Dict* dict, const std::string& key)
 } // namespace
 
 namespace {
+// Unlike the other fields of a DHT message, the token in a get_peers
+// reply is not needed to process the reply itself: it is only used to
+// announce ourselves to the replying node afterwards.  Some bootstrap
+// routers omit it (or put a non-string value there).  Such a reply can
+// still advance the lookup, so do not reject it wholesale; returning
+// nullptr means "no usable token".
+const String* getTokenIfPresent(const Dict* dict)
+{
+  return downcast<String>(dict->get(DHTGetPeersReplyMessage::TOKEN));
+}
+} // namespace
+
+namespace {
 const Integer* getInteger(const Dict* dict, const std::string& key)
 {
   const Integer* c = downcast<Integer>(dict->get(key));
@@ -445,9 +458,20 @@ DHTMessageFactoryImpl::createGetPeersReplyMessage(
       }
     }
   }
-  const String* token = getString(rDict, DHTGetPeersReplyMessage::TOKEN);
+  // A get_peers reply without a usable token still carries nodes (and
+  // possibly peers) that the lookup can use.  Keep those and mark the
+  // reply as tokenless by passing an empty token; DHTPeerLookupTask
+  // will not announce to such nodes.
+  const String* token = getTokenIfPresent(rDict);
+  if (!token) {
+    A2_LOG_DEBUG(fmt("Tokenless get_peers reply from %s:%u; "
+                     "using it for traversal only",
+                     remoteNode->getIPAddress().c_str(),
+                     remoteNode->getPort()));
+  }
   return createGetPeersReplyMessage(remoteNode, std::move(nodes),
-                                    std::move(peers), token->s(),
+                                    std::move(peers),
+                                    token ? token->s() : std::string(),
                                     transactionID);
 }
 
