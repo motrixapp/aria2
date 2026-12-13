@@ -115,6 +115,9 @@ private:
 // SQLite. Dropping the pruner abandons outstanding work without waiting on IO.
 class Sqlite3CheckpointPruner {
 public:
+  // Resolve terminal legacy tombstones before a fresh task can claim a path.
+  static void retireMissingImports(Sqlite3PersistenceStore& store);
+
   // Called periodically from the event loop. True when maintenance is done.
   bool poll(Sqlite3PersistenceStore& store);
 

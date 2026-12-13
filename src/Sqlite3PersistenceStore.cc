@@ -46,6 +46,7 @@
 #include "LogFactory.h"
 #include "Logger.h"
 #include "Sqlite3Migrations.h"
+#include "Sqlite3BtProgressInfoFile.h"
 #include "util.h"
 
 namespace aria2 {
@@ -153,6 +154,7 @@ void Sqlite3PersistenceStore::open()
   }
 
   migrateIfNeeded(*this);
+  Sqlite3CheckpointPruner::retireMissingImports(*this);
   // A pathless checkpoint is looked up by GID alone. A new task may reuse
   // that GID as soon as RPC accepts commands. Retire abandoned v2 rows
   // before restoring the session, without probing any output paths.
