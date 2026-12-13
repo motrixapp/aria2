@@ -77,6 +77,7 @@ class Sqlite3BtProgressInfoFileTest : public CppUnit::TestFixture {
   CPPUNIT_TEST(testLegacyGidRowIsFoundAndReplaced);
   CPPUNIT_TEST(testPruneDropsOnlyDefunctOrphans);
   CPPUNIT_TEST(testStaleCheckpointProbe);
+  CPPUNIT_TEST(testPathlessCheckpointGidReuse);
 #endif
   CPPUNIT_TEST_SUITE_END();
 
@@ -173,6 +174,7 @@ public:
   void testLegacyGidRowIsFoundAndReplaced();
   void testPruneDropsOnlyDefunctOrphans();
   void testStaleCheckpointProbe();
+  void testPathlessCheckpointGidReuse();
 
 private:
   // A second download of the same output path under a different gid — the
@@ -426,6 +428,30 @@ void Sqlite3BtProgressInfoFileTest::testLegacyGidRowIsFoundAndReplaced()
             gidHex));
 }
 
+void Sqlite3BtProgressInfoFileTest::testPathlessCheckpointGidReuse()
+{
+  const auto owner = GroupId::toHex(rg_->getGID());
+  const auto reused = GroupId::toHex(0x0000000000000b01ULL);
+  for (const auto& gid : {owner, reused}) {
+    exec("INSERT INTO task_progress(gid,out_path,piece_length,total_length,"
+         "bitfield,digest,updated_at) VALUES('" + gid +
+         "',NULL,1024,1024,X'80',X'01',1)");
+  }
+  store_->finalCheckpointAndClose();
+  store_->open();
+  // A new admission can reuse a GID before the first background sweep.
+  exec("INSERT INTO task(gid,state,serialized,queue_position,digest,"
+       "created_at,updated_at) VALUES('" + reused +
+       "','paused','',1,X'',0,0)");
+  auto next = rebind(0x0000000000000b01ULL, "unrelated.bin");
+  Sqlite3BtProgressInfoFile fresh(next.dctx, pieceStorage_, option_.get(),
+                                  store_.get());
+  CPPUNIT_ASSERT(!fresh.exists());
+  Sqlite3BtProgressInfoFile retained(dctx_, pieceStorage_, option_.get(),
+                                     store_.get());
+  CPPUNIT_ASSERT(retained.exists());
+}
+
 void Sqlite3BtProgressInfoFileTest::testStaleCheckpointProbe()
 {
   auto root = std::string(A2_TEST_OUT_DIR) + "/prune-missing-";
@@ -499,7 +525,7 @@ void Sqlite3BtProgressInfoFileTest::testPruneDropsOnlyDefunctOrphans()
        "', 'waiting', '', 1, X'', 0, 0)");
   save(0x0000000000000a03ULL, owned);
 
-  // Reopening the database never walks files or deletes checkpoints.
+  // Opening the database leaves path-addressed checkpoints for the sweep.
   store_->finalCheckpointAndClose();
   store_->open();
   CPPUNIT_ASSERT_EQUAL(

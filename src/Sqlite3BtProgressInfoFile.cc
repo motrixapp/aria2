@@ -707,6 +707,79 @@ bool confirmedMissing(const std::string& path)
 }
 } // namespace
 
+void Sqlite3CheckpointPruner::retireMissingImports(Sqlite3PersistenceStore& store)
+{
+  // A terminally invalidated import still blocks a fresh download if its
+  // original checkpoint survives. Restrict synchronous probes to those
+  // receipts, leaving ordinary paths and pending imports out of startup.
+  auto* db = store.raw();
+  const char* candidates =
+      " FROM legacy_checkpoint_import i JOIN task_progress p"
+      " ON p.out_path=i.target_path AND p.gid=i.gid"
+      " AND p.digest=i.progress_digest AND p.updated_at=i.created_at"
+      " WHERE i.consumed=2 AND p.is_torrent=0"
+      " AND NOT EXISTS (SELECT 1 FROM task WHERE gid=p.gid)";
+  struct Claim {
+    std::string target;
+    std::string token;
+    sqlite3_int64 rowid;
+  };
+  std::vector<Claim> missing;
+  {
+    StmtGuard stmt;
+    auto sql = std::string("SELECT i.target_path, i.token, p.rowid") + candidates;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt.stmt, nullptr) !=
+        SQLITE_OK) {
+      throw DL_ABORT_EX("Cannot read invalidated legacy checkpoints");
+    }
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+      const auto* path = sqlite3_column_text(stmt, 0);
+      const auto* token = sqlite3_column_text(stmt, 1);
+      if (path && token) {
+        std::string target(reinterpret_cast<const char*>(path),
+                           sqlite3_column_bytes(stmt, 0));
+        if (confirmedMissing(target)) {
+          missing.push_back({std::move(target),
+                             reinterpret_cast<const char*>(token),
+                             sqlite3_column_int64(stmt, 2)});
+        }
+      }
+    }
+    if (rc != SQLITE_DONE) {
+      throw DL_ABORT_EX("Cannot enumerate invalidated legacy checkpoints");
+    }
+  }
+  if (missing.empty()) {
+    return;
+  }
+  // Keep the consumed receipt. Recheck the original claim inside the
+  // transaction, without holding the writer lock during filesystem IO.
+  store.withTransaction([&]() {
+    StmtGuard del;
+    auto sql = std::string("DELETE FROM task_progress WHERE rowid IN"
+                           " (SELECT p.rowid") + candidates +
+               " AND i.target_path=? AND i.token=? AND p.rowid=?)";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &del.stmt, nullptr) != SQLITE_OK) {
+      throw DL_ABORT_EX("Cannot prepare legacy checkpoint retirement");
+    }
+    for (const auto& claim : missing) {
+      if (!legacyCheckpointPending(store, claim.target)) {
+        continue;
+      }
+      sqlite3_reset(del);
+      sqlite3_bind_text(del, 1, claim.target.data(), claim.target.size(),
+                        SQLITE_STATIC);
+      sqlite3_bind_text(del, 2, claim.token.data(), claim.token.size(),
+                        SQLITE_STATIC);
+      sqlite3_bind_int64(del, 3, claim.rowid);
+      if (sqlite3_step(del) != SQLITE_DONE) {
+        throw DL_ABORT_EX("Cannot retire missing legacy checkpoint");
+      }
+    }
+  });
+}
+
 struct Sqlite3CheckpointPruner::Batch {
   struct Entry {
     int64_t rowid;
