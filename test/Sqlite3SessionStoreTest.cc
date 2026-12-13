@@ -45,6 +45,7 @@
 #include <cppunit/extensions/HelperMacros.h>
 
 #include "DownloadContext.h"
+#include "DownloadResult.h"
 #include "Cookie.h"
 #include "CookieStorage.h"
 #include "FileEntry.h"
@@ -68,6 +69,7 @@ class Sqlite3SessionStoreTest : public CppUnit::TestFixture {
   CPPUNIT_TEST(testTaskCookiesRoundTripIncludingEmpty);
   CPPUNIT_TEST(testTaskCookieReplacement);
   CPPUNIT_TEST(testDeleteTaskRemovesRow);
+  CPPUNIT_TEST(testRetireCompletedCheckpoint);
   CPPUNIT_TEST(testUpdateTaskState);
   CPPUNIT_TEST_SUITE_END();
 
@@ -86,6 +88,7 @@ public:
   void testTaskCookiesRoundTripIncludingEmpty();
   void testTaskCookieReplacement();
   void testDeleteTaskRemovesRow();
+  void testRetireCompletedCheckpoint();
   void testUpdateTaskState();
 };
 
@@ -501,6 +504,50 @@ void Sqlite3SessionStoreTest::testTaskCookieReplacement()
   CPPUNIT_ASSERT_EQUAL(SQLITE_ROW, sqlite3_step(stmt));
   CPPUNIT_ASSERT_EQUAL(0, sqlite3_column_int(stmt, 0));
   sqlite3_finalize(stmt);
+}
+
+void Sqlite3SessionStoreTest::testRetireCompletedCheckpoint()
+{
+  Sqlite3SessionStore session(store_.get());
+  DownloadResult result;
+  result.gid = GroupId::create();
+  auto gid = result.gid->toHex();
+  result.totalLength = result.completedLength = result.pieceLength = 1024;
+  result.inMemoryDownload = false;
+  result.fileEntries.emplace_back(std::make_shared<FileEntry>("payload", 1024, 0));
+  result.bitfield.assign(1, '\x80');
+  auto db = store_->raw();
+  const auto run = [&](const std::string& sql) {
+    CPPUNIT_ASSERT_EQUAL(SQLITE_OK, sqlite3_exec(db, sql.c_str(), nullptr,
+                                                 nullptr, nullptr));
+  };
+  run("INSERT INTO task_progress(gid,out_path,piece_length,total_length,"
+      "bitfield,digest,updated_at) VALUES('" + gid +
+      "','payload',1024,1024,X'80',X'01',1)");
+  const auto verify = [&](int count) {
+    session.deleteTask(gid, &result);
+    sqlite3_stmt* stmt = nullptr;
+    CPPUNIT_ASSERT_EQUAL(SQLITE_OK, sqlite3_prepare_v2(
+        db, "SELECT count(*) FROM task_progress", -1, &stmt, nullptr));
+    CPPUNIT_ASSERT_EQUAL(SQLITE_ROW, sqlite3_step(stmt));
+    const auto rows = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    CPPUNIT_ASSERT_EQUAL(count, rows);
+  };
+  result.result = error_code::UNKNOWN_ERROR;
+  verify(1);
+  result.result = error_code::FINISHED;
+  result.completedLength = 512;
+  verify(1);
+  result.completedLength = 1024;
+  run("UPDATE task_progress SET is_torrent=1");
+  verify(1);
+  run("UPDATE task_progress SET is_torrent=0, bitfield=X'00'");
+  verify(1);
+  run("UPDATE task_progress SET bitfield=X'80', out_path='another'");
+  verify(1);
+  run("UPDATE task_progress SET out_path='payload'");
+  verify(0);
 }
 
 void Sqlite3SessionStoreTest::testDeleteTaskRemovesRow()

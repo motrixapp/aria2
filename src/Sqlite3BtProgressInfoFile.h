@@ -41,6 +41,7 @@
 
 #include "BtProgressInfoFile.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -70,11 +71,6 @@ public:
   void validateFileOpen(bool destructive = false) CXX11_OVERRIDE;
   void removeFile() CXX11_OVERRIDE;
   void updateFilename() CXX11_OVERRIDE;
-
-  // Drop checkpoints that no task row owns and whose data file no longer
-  // exists. Without a foreign key into `task`, nothing else reclaims the
-  // checkpoint of a download the front-end removed together with its files.
-  static void pruneDefunct(Sqlite3PersistenceStore& store);
 
   // Whether a checkpoint is saved for this output path. `windowsPaths`
   // compares separator- and case-insensitively: aria2 joins --dir and --out
@@ -113,6 +109,20 @@ private:
   std::string outPath_;
   std::string filename_;
   std::string lastDigest_;
+};
+
+// One background path probe batch at a time. Only the engine thread touches
+// SQLite. Dropping the pruner abandons outstanding work without waiting on IO.
+class Sqlite3CheckpointPruner {
+public:
+  // Called periodically from the event loop. True when maintenance is done.
+  bool poll(Sqlite3PersistenceStore& store);
+
+private:
+  struct Batch;
+  std::shared_ptr<Batch> batch_;
+  int64_t cursor_ = 0;
+  int64_t lastRow_ = 0;
 };
 
 } // namespace aria2

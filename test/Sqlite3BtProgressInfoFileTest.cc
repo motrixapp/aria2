@@ -76,6 +76,7 @@ class Sqlite3BtProgressInfoFileTest : public CppUnit::TestFixture {
   CPPUNIT_TEST(testRemoveFileDropsCheckpointByPath);
   CPPUNIT_TEST(testLegacyGidRowIsFoundAndReplaced);
   CPPUNIT_TEST(testPruneDropsOnlyDefunctOrphans);
+  CPPUNIT_TEST(testStaleCheckpointProbe);
 #endif
   CPPUNIT_TEST_SUITE_END();
 
@@ -171,6 +172,7 @@ public:
   void testRemoveFileDropsCheckpointByPath();
   void testLegacyGidRowIsFoundAndReplaced();
   void testPruneDropsOnlyDefunctOrphans();
+  void testStaleCheckpointProbe();
 
 private:
   // A second download of the same output path under a different gid — the
@@ -424,6 +426,49 @@ void Sqlite3BtProgressInfoFileTest::testLegacyGidRowIsFoundAndReplaced()
             gidHex));
 }
 
+void Sqlite3BtProgressInfoFileTest::testStaleCheckpointProbe()
+{
+  auto root = std::string(A2_TEST_OUT_DIR) + "/prune-missing-";
+  for (int i = 0; i < 130; ++i) {
+    auto n = std::to_string(i);
+    exec("INSERT INTO task_progress(gid,out_path,piece_length,total_length,"
+         "bitfield,digest,updated_at) VALUES ('g" + n + "','" + root + n +
+         "',1024,1024,X'80',X'ff00',1)");
+  }
+  exec("UPDATE task_progress SET out_path=out_path||'/absent' WHERE gid='g4'");
+  exec("UPDATE task_progress SET out_path=NULL WHERE gid='g5'");
+  exec("INSERT INTO legacy_checkpoint_import "
+       "(token,fingerprint,gid,target_path,control_digest,progress_digest,"
+       "created_at) SELECT 'pending','fp',gid,out_path,'hash',digest,1 "
+       "FROM task_progress WHERE gid='g6'");
+  Sqlite3CheckpointPruner pruner;
+  CPPUNIT_ASSERT(!pruner.poll(*store_));
+  // Replace a path, update progress, and reclaim a GID between snapshot
+  // and commit. None of these may be removed by the original probe.
+  exec("UPDATE task_progress SET gid='other' WHERE gid='g0'");
+  exec("UPDATE task_progress SET digest=X'fe' WHERE gid='g1'");
+  exec("INSERT INTO task(gid,state,serialized,queue_position,digest,"
+       "created_at,updated_at) VALUES('g2','paused','',0,X'',0,0)");
+  exec("UPDATE task_progress SET updated_at=2 WHERE gid='g3'");
+  exec("UPDATE task_progress SET out_path='reused' WHERE gid='g7'");
+  exec("INSERT INTO legacy_checkpoint_import "
+       "(token,fingerprint,gid,target_path,control_digest,progress_digest,"
+       "created_at,consumed) SELECT 'invalid','fp',gid,out_path,'hash',digest,"
+       "1,2 FROM task_progress WHERE gid='g8'");
+  for (int i = 0; !pruner.poll(*store_); ++i) {
+    CPPUNIT_ASSERT(i < 2000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const auto query = "SELECT COUNT(*) FROM task_progress WHERE gid=?";
+  for (const auto* gid : {"other", "g1", "g2", "g3", "g4", "g6", "g7", "g8"}) {
+    CPPUNIT_ASSERT_EQUAL((int64_t)1, count(query, gid));
+  }
+  CPPUNIT_ASSERT_EQUAL((int64_t)0, count(query, "g5"));
+  CPPUNIT_ASSERT_EQUAL((int64_t)0, count(query, "g129"));
+  CPPUNIT_ASSERT_EQUAL(
+      (int64_t)8, count("SELECT COUNT(*) FROM task_progress WHERE gid <> ?", ""));
+}
+
 void Sqlite3BtProgressInfoFileTest::testPruneDropsOnlyDefunctOrphans()
 {
   // Without the CASCADE nothing else reclaims a checkpoint whose download
@@ -454,7 +499,17 @@ void Sqlite3BtProgressInfoFileTest::testPruneDropsOnlyDefunctOrphans()
        "', 'waiting', '', 1, X'', 0, 0)");
   save(0x0000000000000a03ULL, owned);
 
-  Sqlite3BtProgressInfoFile::pruneDefunct(*store_);
+  // Reopening the database never walks files or deletes checkpoints.
+  store_->finalCheckpointAndClose();
+  store_->open();
+  CPPUNIT_ASSERT_EQUAL(
+      (int64_t)1,
+      count("SELECT COUNT(*) FROM task_progress WHERE out_path = ?", gone));
+  Sqlite3CheckpointPruner pruner;
+  for (int i = 0; !pruner.poll(*store_); ++i) {
+    CPPUNIT_ASSERT(i < 2000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
 
   CPPUNIT_ASSERT_EQUAL(
       (int64_t)1,

@@ -45,6 +45,8 @@
 
 #include "Cookie.h"
 #include "CookieStorage.h"
+#include "DownloadResult.h"
+#include "FileEntry.h"
 #  include "A2STR.h"
 #  include "DlAbortEx.h"
 #  include "GroupId.h"
@@ -319,7 +321,7 @@ void Sqlite3SessionStore::saveAllTasks(RequestGroupMan* rgman)
   // created_at and queue_position on conflict (Task 17), and the INSERT path
   // appends via COALESCE(MAX(queue_position)+1, 0). No DELETE on existing
   // rows. (task_progress is path-addressed and independent of task rows
-  // since schema v3; see Sqlite3BtProgressInfoFile::pruneDefunct.)
+  // since schema v3; see Sqlite3CheckpointPruner.)
   for (const auto& rg : rgman->getRequestGroups()) {
     upsertTask(rg, false);
     liveGids.push_back(rg->getGID());
@@ -895,11 +897,43 @@ void Sqlite3SessionStore::deleteHttpResumeContext(const std::string& gidHex)
   });
 }
 
-void Sqlite3SessionStore::deleteTask(const std::string& gidHex)
+void Sqlite3SessionStore::deleteTask(const std::string& gidHex,
+                                     const DownloadResult* retired)
 {
   sqlite3* db = store_->raw();
 
   store_->withTransaction([&]() {
+    // --force-save also checkpoints finished HTTP downloads. Retire only
+    // the exact completed single-file payload on explicit result removal.
+    // An evicted result, a failed download, a BT seed or a reused path
+    // cannot establish this identity. Never infer it from old history.
+    if (retired && retired->result == error_code::FINISHED &&
+        !retired->inMemoryDownload && retired->infoHash.empty() &&
+        retired->gid && retired->gid->toHex() == gidHex &&
+        retired->fileEntries.size() == 1 && retired->totalLength > 0 &&
+        retired->completedLength == retired->totalLength &&
+        !retired->bitfield.empty()) {
+      StmtGuard progress;
+      if (sqlite3_prepare_v2(
+              db,
+              "DELETE FROM task_progress WHERE gid=? AND out_path=?"
+              " AND is_torrent=0 AND total_length=? AND piece_length=?"
+              " AND bitfield=? AND NOT EXISTS (SELECT 1 FROM "
+              "legacy_checkpoint_import WHERE target_path=task_progress."
+              "out_path AND consumed<>1)",
+              -1, &progress.stmt, nullptr) != SQLITE_OK) {
+        throw DL_ABORT_EX("Cannot prepare completed checkpoint retirement");
+      }
+      bindText(progress, 1, gidHex);
+      bindText(progress, 2, retired->fileEntries.front()->getPath());
+      sqlite3_bind_int64(progress, 3, retired->totalLength);
+      sqlite3_bind_int64(progress, 4, retired->pieceLength);
+      sqlite3_bind_blob(progress, 5, retired->bitfield.data(),
+                        retired->bitfield.size(), SQLITE_STATIC);
+      if (sqlite3_step(progress) != SQLITE_DONE) {
+        throw DL_ABORT_EX("Cannot retire completed checkpoint");
+      }
+    }
     StmtGuard stmt;
     if (sqlite3_prepare_v2(db, kDeleteTaskSql, -1, &stmt.stmt, nullptr) !=
         SQLITE_OK) {

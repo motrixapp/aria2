@@ -77,6 +77,7 @@ class WebSocketSessionMan;
 #ifdef HAVE_SQLITE3
 class Sqlite3PersistenceStore;
 class Sqlite3SessionStore;
+class Sqlite3CheckpointPruner;
 #endif // HAVE_SQLITE3
 
 namespace util {
@@ -152,6 +153,8 @@ private:
 
 #ifdef HAVE_SQLITE3
   std::unique_ptr<Sqlite3PersistenceStore> sqlite3Store_;
+  std::unique_ptr<Sqlite3CheckpointPruner> checkpointPruner_;
+  Timer lastPrune_;
   std::unique_ptr<Sqlite3SessionStore> sqlite3SessionStoreCache_;
 #endif // HAVE_SQLITE3
 

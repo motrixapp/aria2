@@ -277,6 +277,10 @@ if test "x$with_sqlite3" = "xyes"; then
     LIBS="$SQLITE3_LIBS $LIBS"
     AC_CHECK_FUNCS([sqlite3_open_v2])
     LIBS=$save_LIBS
+    case "$host" in
+      *mingw*) ;;
+      *) AC_SEARCH_LIBS([pthread_create], [pthread]) ;;
+    esac
   else
     AC_MSG_WARN([$SQLITE3_PKG_ERRORS])
     if test "x$with_sqlite3_requested" = "xyes"; then

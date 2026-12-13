@@ -38,9 +38,19 @@
 #ifdef HAVE_SQLITE3
 
 #include <algorithm>
-#include <cstring>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <vector>
+
+#ifdef __MINGW32__
+#  include <windows.h>
+#else
+#  include <sys/stat.h>
+#  include <system_error>
+#  include <thread>
+#endif
 
 #include <sqlite3.h>
 
@@ -50,7 +60,6 @@
 #include "DlAbortEx.h"
 #include "DownloadContext.h"
 #include "DownloadFailureException.h"
-#include "File.h"
 #include "GroupId.h"
 #include "MessageDigest.h"
 #include "Option.h"
@@ -186,11 +195,22 @@ const char* const kDeleteSql =
     "DELETE FROM task_progress"
     " WHERE out_path = ?1 OR (out_path IS NULL AND gid = ?2)";
 
+// Bound both the number of rows retained and the life of the sweep. The
+// receipt for a pending or invalidated legacy import must remain intact.
 const char* const kOrphanSql =
-    "SELECT rowid, out_path FROM task_progress"
-    " WHERE gid NOT IN (SELECT gid FROM task)";
+    "SELECT rowid, gid, out_path, updated_at, digest FROM task_progress p"
+    " WHERE rowid > ? AND rowid <= ?"
+    " AND NOT EXISTS (SELECT 1 FROM task WHERE gid=p.gid)"
+    " AND NOT EXISTS (SELECT 1 FROM legacy_checkpoint_import"
+    " WHERE target_path=p.out_path AND consumed<>1)"
+    " ORDER BY rowid LIMIT 64";
 
-const char* const kDeleteRowSql = "DELETE FROM task_progress WHERE rowid = ?";
+const char* const kDeleteRowSql =
+    "DELETE FROM task_progress WHERE rowid=? AND gid=? AND out_path IS ?"
+    " AND updated_at=? AND digest=?"
+    " AND NOT EXISTS (SELECT 1 FROM task WHERE gid=task_progress.gid)"
+    " AND NOT EXISTS (SELECT 1 FROM legacy_checkpoint_import"
+    " WHERE target_path=task_progress.out_path AND consumed<>1)";
 
 const char* const kExistsByPathSql =
     "SELECT 1 FROM task_progress WHERE out_path = ? LIMIT 1";
@@ -649,57 +669,198 @@ bool Sqlite3BtProgressInfoFile::existsForPath(Sqlite3PersistenceStore& store,
   return sqlite3_step(stmt) == SQLITE_ROW;
 }
 
-void Sqlite3BtProgressInfoFile::pruneDefunct(Sqlite3PersistenceStore& store)
+namespace {
+bool confirmedMissing(const std::string& path)
 {
-  // Mirrors RequestGroup::removeDefunctControlFile for checkpoints whose
-  // download will never be started again to trigger it: no task row owns
-  // them, so nothing reopens the path. A checkpoint whose data file still
-  // exists is kept — that is exactly the errored download a retry resumes.
-  sqlite3* db = store.raw();
-  std::vector<sqlite3_int64> doomed;
+  if (path.empty() || path.find('\0') != std::string::npos) {
+    return false;
+  }
+#ifdef __MINGW32__
+  // _wstat maps several network failures to ENOENT. Only a missing leaf,
+  // not a missing share, directory or drive, permits reclamation.
+  const auto wide = utf8ToWPath(path);
+  if (GetFileAttributesW(wide.c_str()) != INVALID_FILE_ATTRIBUTES ||
+      GetLastError() != ERROR_FILE_NOT_FOUND) {
+    return false;
+  }
+  const auto slash = wide.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) {
+    return false;
+  }
+  const auto parent = wide.substr(0, slash + 1);
+  const auto attrs = GetFileAttributesW(parent.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+#else
+  // lstat preserves dangling symlinks. Keep the checkpoint when a mount
+  // or parent directory is inaccessible, including a missing mount point.
+  struct stat st;
+  if (lstat(path.c_str(), &st) == 0 || errno != ENOENT) {
+    return false;
+  }
+  const auto slash = path.rfind('/');
+  if (slash == std::string::npos) {
+    return false;
+  }
+  const auto parent = path.substr(0, slash ? slash : 1);
+  return stat(parent.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+} // namespace
+
+struct Sqlite3CheckpointPruner::Batch {
+  struct Entry {
+    int64_t rowid;
+    std::string gid;
+    std::string path;
+    int64_t updated;
+    std::string digest;
+    bool pathless;
+    bool remove;
+  };
+  std::vector<Entry> rows;
+  std::atomic<bool> done{false};
+
+  static void probe(std::shared_ptr<Batch> batch)
+  {
+    // The worker owns only its snapshot. A blocked filesystem call can
+    // safely outlive the engine and never holds a read transaction.
+    for (auto& row : batch->rows) {
+      if (batch.use_count() == 1) {
+        return;
+      }
+      try {
+        row.remove = row.pathless || confirmedMissing(row.path);
+      }
+      catch (...) {
+        // An unreadable or malformed path is not evidence of deletion.
+      }
+    }
+    batch->done.store(true);
+  }
+
+#ifdef __MINGW32__
+  static DWORD WINAPI run(void* arg)
+  {
+    std::unique_ptr<std::shared_ptr<Batch>> batch(
+        static_cast<std::shared_ptr<Batch>*>(arg));
+    probe(std::move(*batch));
+    return 0;
+  }
+#endif
+  static bool launch(const std::shared_ptr<Batch>& batch)
+  {
+#ifdef __MINGW32__
+    // The win32 MinGW runtime does not always provide std::thread.
+    auto arg = new std::shared_ptr<Batch>(batch);
+    if (!QueueUserWorkItem(run, arg, WT_EXECUTELONGFUNCTION)) {
+      delete arg;
+      return false;
+    }
+#else
+    try {
+      std::thread(probe, batch).detach();
+    }
+    catch (const std::system_error&) {
+      return false;
+    }
+#endif
+    return true;
+  }
+
+  void apply(Sqlite3PersistenceStore& store)
+  {
+    if (std::none_of(rows.begin(), rows.end(),
+                     [](const Entry& row) { return row.remove; })) {
+      return;
+    }
+    store.withTransaction([&]() {
+      StmtGuard del;
+      if (sqlite3_prepare_v2(store.raw(), kDeleteRowSql, -1, &del.stmt,
+                             nullptr) != SQLITE_OK) {
+        throw DL_ABORT_EX("Cannot prepare checkpoint reclamation");
+      }
+      for (const auto& row : rows) {
+        if (!row.remove) {
+          continue;
+        }
+        sqlite3_reset(del);
+        sqlite3_bind_int64(del, 1, row.rowid);
+        sqlite3_bind_text(del, 2, row.gid.data(), row.gid.size(), SQLITE_STATIC);
+        if (row.pathless) {
+          sqlite3_bind_null(del, 3);
+        }
+        else {
+          sqlite3_bind_text(del, 3, row.path.data(), row.path.size(),
+                            SQLITE_STATIC);
+        }
+        sqlite3_bind_int64(del, 4, row.updated);
+        sqlite3_bind_blob(del, 5, row.digest.data(), row.digest.size(),
+                          SQLITE_STATIC);
+        if (sqlite3_step(del) != SQLITE_DONE) {
+          throw DL_ABORT_EX("Cannot reclaim defunct checkpoint");
+        }
+      }
+    });
+  }
+};
+
+bool Sqlite3CheckpointPruner::poll(Sqlite3PersistenceStore& store)
+{
+  auto* db = store.raw();
+  if (batch_) {
+    if (!batch_->done.load()) {
+      return false;
+    }
+    batch_->apply(store);
+    batch_.reset();
+    if (cursor_ >= lastRow_) {
+      return true;
+    }
+  }
+  else {
+    StmtGuard last;
+    if (sqlite3_prepare_v2(db, "SELECT max(rowid) FROM task_progress", -1,
+                           &last.stmt, nullptr) != SQLITE_OK ||
+        sqlite3_step(last) != SQLITE_ROW) {
+      return true;
+    }
+    lastRow_ = sqlite3_column_int64(last, 0);
+  }
+  auto batch = std::make_shared<Batch>();
   {
     StmtGuard stmt;
     if (sqlite3_prepare_v2(db, kOrphanSql, -1, &stmt.stmt, nullptr) !=
         SQLITE_OK) {
-      A2_LOG_WARN(fmt("sqlite3-persistence: prepare orphan task_progress scan"
-                      " failed: %s",
-                      sqlite3_errmsg(db)));
-      return;
+      return true;
     }
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-      const unsigned char* path = sqlite3_column_text(stmt, 1);
-      // A pathless orphan is a schema-v2 row whose task is gone: v2 would
-      // have cascaded it away, and nothing can find it by path.
-      if (!path ||
-          !File(reinterpret_cast<const char*>(path)).exists()) {
-        doomed.push_back(sqlite3_column_int64(stmt, 0));
+    sqlite3_bind_int64(stmt, 1, cursor_);
+    sqlite3_bind_int64(stmt, 2, lastRow_);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+      const auto text = [&](int col) {
+        auto value = sqlite3_column_text(stmt, col);
+        return value ? std::string(reinterpret_cast<const char*>(value),
+                                   sqlite3_column_bytes(stmt, col))
+                     : std::string{};
+      };
+      cursor_ = sqlite3_column_int64(stmt, 0);
+      const bool pathless = sqlite3_column_type(stmt, 2) == SQLITE_NULL;
+      const auto* digest =
+          static_cast<const char*>(sqlite3_column_blob(stmt, 4));
+      std::string bytes;
+      if (digest) {
+        bytes.assign(digest, sqlite3_column_bytes(stmt, 4));
       }
+      batch->rows.push_back({cursor_, text(1), text(2),
+                             sqlite3_column_int64(stmt, 3), std::move(bytes),
+                             pathless, false});
+    }
+    if (rc != SQLITE_DONE || batch->rows.empty()) {
+      return true;
     }
   }
-  if (doomed.empty()) {
-    return;
-  }
-  store.withTransaction([&]() {
-    StmtGuard del;
-    if (sqlite3_prepare_v2(db, kDeleteRowSql, -1, &del.stmt, nullptr) !=
-        SQLITE_OK) {
-      throw DL_ABORT_EX(fmt("sqlite3-persistence: prepare DELETE task_progress"
-                            " row failed: %s",
-                            sqlite3_errmsg(db)));
-    }
-    for (auto rowid : doomed) {
-      sqlite3_reset(del);
-      sqlite3_bind_int64(del, 1, rowid);
-      if (sqlite3_step(del) != SQLITE_DONE) {
-        throw DL_ABORT_EX(
-            fmt("sqlite3-persistence: DELETE task_progress row failed: %s",
-                sqlite3_errmsg(db)));
-      }
-    }
-  });
-  A2_LOG_NOTICE(fmt("sqlite3-persistence: pruned %zu defunct task_progress"
-                    " row(s)",
-                    doomed.size()));
+  batch_ = std::move(batch);
+  return !Batch::launch(batch_);
 }
 
 #ifdef ENABLE_BITTORRENT
