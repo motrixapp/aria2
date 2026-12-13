@@ -153,6 +153,30 @@ void Sqlite3PersistenceStore::open()
   }
 
   migrateIfNeeded(*this);
+  // A pathless checkpoint is looked up by GID alone. A new task may reuse
+  // that GID as soon as RPC accepts commands. Retire abandoned v2 rows
+  // before restoring the session, without probing any output paths.
+  const char* orphan = " FROM task_progress WHERE out_path IS NULL"
+                       " AND NOT EXISTS (SELECT 1 FROM task"
+                       " WHERE task.gid = task_progress.gid)";
+  sqlite3_stmt* probe = nullptr;
+  auto query = std::string("SELECT 1") + orphan + " LIMIT 1";
+  if (sqlite3_prepare_v2(db_, query.c_str(), -1, &probe, nullptr) != SQLITE_OK) {
+    throw DL_ABORT_EX(fmt("sqlite3-persistence: check pathless progress: %s",
+                          sqlite3_errmsg(db_)));
+  }
+  const int rc = sqlite3_step(probe);
+  sqlite3_finalize(probe);
+  if (rc == SQLITE_DONE) {
+    return;
+  }
+  // Avoid taking the writer lock on the ordinary no-op startup path.
+  if (rc != SQLITE_ROW ||
+      sqlite3_exec(db_, (std::string("DELETE") + orphan).c_str(), nullptr,
+                   nullptr, nullptr) != SQLITE_OK) {
+    throw DL_ABORT_EX(fmt("sqlite3-persistence: retire pathless progress: %s",
+                          sqlite3_errmsg(db_)));
+  }
 }
 
 void Sqlite3PersistenceStore::applyPragmas()

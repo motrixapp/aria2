@@ -584,6 +584,9 @@ jobs:
           'aria2 fork build for Motrix. Base: upstream 1.37.0.' \
           '' \
           'Highlights:' \
+          '- Start RPC without waiting for a scan of old checkpoint paths on slow disks and network shares (agalwood/Motrix#2629).' \
+          '- Check paths in background batches and revalidate checkpoint identity and ownership before cleanup.' \
+          '- Retire matching completed single-file progress and prevent stale pathless progress from following a reused GID.' \
           '- Try remaining resolved addresses when Winsock reports an asynchronous connect failure; preserve the default DNS and IPv6 policies.' \
           '- Handle failed and timed-out backup IPv4 connections, and report exhausted TCP candidates as network errors.' \
           '- Restore HTTP/FTP output paths relative to the download directory, including leading-slash paths sent by cloud-drive RPC clients (agalwood/Motrix#2502).' \
