@@ -75,6 +75,7 @@
 #endif // ENABLE_WEBSOCKET
 #ifdef HAVE_SQLITE3
 #  include "Sqlite3PersistenceStore.h"
+#  include "Sqlite3BtProgressInfoFile.h"
 #  include "Sqlite3SessionStore.h"
 #endif // HAVE_SQLITE3
 #include "Option.h"
@@ -273,6 +274,21 @@ void DownloadEngine::afterEachIteration()
     setRefreshInterval(std::chrono::milliseconds(0));
     return;
   }
+#ifdef HAVE_SQLITE3
+  if (checkpointPruner_ && !isHaltRequested() &&
+      lastPrune_.difference(global::wallclock()) >= std::chrono::seconds(1)) {
+    lastPrune_ = global::wallclock();
+    try {
+      if (checkpointPruner_->poll(*sqlite3Store_)) {
+        checkpointPruner_.reset();
+      }
+    }
+    catch (RecoverableException& ex) {
+      A2_LOG_WARN_EX("sqlite3-persistence: checkpoint maintenance skipped", ex);
+      checkpointPruner_.reset();
+    }
+  }
+#endif
 }
 
 void DownloadEngine::requestHalt()
@@ -665,6 +681,11 @@ void DownloadEngine::setSqlite3Store(
     std::unique_ptr<Sqlite3PersistenceStore> store)
 {
   sqlite3Store_ = std::move(store);
+  checkpointPruner_.reset();
+  if (sqlite3Store_) {
+    checkpointPruner_ = make_unique<Sqlite3CheckpointPruner>();
+    lastPrune_.reset();
+  }
 }
 
 Sqlite3SessionStore* DownloadEngine::getSqlite3SessionStore()

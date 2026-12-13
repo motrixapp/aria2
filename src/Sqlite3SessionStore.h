@@ -53,6 +53,7 @@ class RequestGroup;
 class Sqlite3PersistenceStore;
 class RequestGroupMan;
 struct HttpResumeContext;
+struct DownloadResult;
 
 class Sqlite3SessionStore {
 public:
@@ -106,7 +107,8 @@ public:
   void deleteHttpResumeContext(const std::string& gidHex);
 
   // Delete the task row identified by gidHex.
-  void deleteTask(const std::string& gidHex);
+  void deleteTask(const std::string& gidHex,
+                  const DownloadResult* retired = nullptr);
 
   // Update only the state column (and updated_at) for the given gid.
   void updateTaskState(const std::string& gidHex, const std::string& state);

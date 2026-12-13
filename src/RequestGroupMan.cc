@@ -1070,6 +1070,9 @@ void RequestGroupMan::forgetStoppedResult(a2_gid_t gid)
 RequestGroupMan::RemoveResult
 RequestGroupMan::removeDownloadResult(a2_gid_t gid)
 {
+#ifdef HAVE_SQLITE3
+  const auto retired = findDownloadResult(gid);
+#endif
   bool memSuccess = downloadResults_.remove(gid);
 #ifdef HAVE_SQLITE3
   bool dbSuccess = false;
@@ -1107,7 +1110,7 @@ RequestGroupMan::removeDownloadResult(a2_gid_t gid)
   // remove path closes that window.
   if (sessionStore_) {
     try {
-      sessionStore_->deleteTask(GroupId::toHex(gid));
+      sessionStore_->deleteTask(GroupId::toHex(gid), retired.get());
     }
     catch (RecoverableException& ex) {
       // Same reasoning as deleteByGid above: a surviving task row reloads
