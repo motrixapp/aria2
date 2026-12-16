@@ -35,6 +35,8 @@ class DHTMessageFactoryImplTest : public CppUnit::TestFixture {
   CPPUNIT_TEST(testCreateGetPeersMessage);
   CPPUNIT_TEST(testCreateGetPeersReplyMessage);
   CPPUNIT_TEST(testCreateGetPeersReplyMessage6);
+  CPPUNIT_TEST(testCreateGetPeersReplyMessageWithoutToken);
+  CPPUNIT_TEST(testCreateGetPeersReplyMessageWithNonStringToken);
   CPPUNIT_TEST(testCreateAnnouncePeerMessage);
   CPPUNIT_TEST(testCreateAnnouncePeerReplyMessage);
   CPPUNIT_TEST(testReceivedErrorMessage);
@@ -83,6 +85,8 @@ public:
   void testCreateGetPeersMessage();
   void testCreateGetPeersReplyMessage();
   void testCreateGetPeersReplyMessage6();
+  void testCreateGetPeersReplyMessageWithoutToken();
+  void testCreateGetPeersReplyMessageWithNonStringToken();
   void testCreateAnnouncePeerMessage();
   void testCreateAnnouncePeerReplyMessage();
   void testReceivedErrorMessage();
@@ -396,6 +400,90 @@ void DHTMessageFactoryImplTest::testCreateGetPeersReplyMessage6()
     }
     CPPUNIT_ASSERT_EQUAL(util::toHex(transactionID, DHT_TRANSACTION_ID_LENGTH),
                          util::toHex(m->getTransactionID()));
+  }
+  catch (Exception& e) {
+    CPPUNIT_FAIL(e.stackTrace());
+  }
+}
+
+void DHTMessageFactoryImplTest::testCreateGetPeersReplyMessageWithoutToken()
+{
+  try {
+    Dict dict;
+    dict.put("t", String::g(transactionID, DHT_TRANSACTION_ID_LENGTH));
+    dict.put("y", "r");
+    auto rDict = Dict::g();
+    rDict->put("id", String::g(remoteNodeID, DHT_ID_LENGTH));
+
+    std::shared_ptr<DHTNode> nodes[2];
+    std::string compactNodeInfo;
+    for (size_t i = 0; i < 2; ++i) {
+      nodes[i] = std::make_shared<DHTNode>();
+      nodes[i]->setIPAddress("192.168.1." + util::uitos(i + 1));
+      nodes[i]->setPort(6881 + i);
+      unsigned char buf[COMPACT_LEN_IPV6];
+      CPPUNIT_ASSERT_EQUAL(COMPACT_LEN_IPV4,
+                           bittorrent::packcompact(buf, nodes[i]->getIPAddress(),
+                                                   nodes[i]->getPort()));
+      compactNodeInfo += std::string(&nodes[i]->getID()[0],
+                                     &nodes[i]->getID()[DHT_ID_LENGTH]) +
+                         std::string(&buf[0], &buf[COMPACT_LEN_IPV4]);
+    }
+    rDict->put("nodes", compactNodeInfo);
+    // Deliberately no "token".
+    dict.put("r", std::move(rDict));
+
+    auto r = factory->createResponseMessage("get_peers", &dict,
+                                            remoteNode_->getIPAddress(),
+                                            remoteNode_->getPort());
+    auto m = dynamic_cast<DHTGetPeersReplyMessage*>(r.get());
+
+    CPPUNIT_ASSERT(m);
+    CPPUNIT_ASSERT(*remoteNode_ == *m->getRemoteNode());
+    CPPUNIT_ASSERT_EQUAL(std::string(), m->getToken());
+    CPPUNIT_ASSERT_EQUAL((size_t)2, m->getClosestKNodes().size());
+    CPPUNIT_ASSERT(*nodes[0] == *m->getClosestKNodes()[0]);
+    CPPUNIT_ASSERT(*nodes[1] == *m->getClosestKNodes()[1]);
+    CPPUNIT_ASSERT_EQUAL(util::toHex(transactionID, DHT_TRANSACTION_ID_LENGTH),
+                         util::toHex(m->getTransactionID()));
+  }
+  catch (Exception& e) {
+    CPPUNIT_FAIL(e.stackTrace());
+  }
+}
+
+void DHTMessageFactoryImplTest::testCreateGetPeersReplyMessageWithNonStringToken()
+{
+  try {
+    Dict dict;
+    dict.put("t", String::g(transactionID, DHT_TRANSACTION_ID_LENGTH));
+    dict.put("y", "r");
+    auto rDict = Dict::g();
+    rDict->put("id", String::g(remoteNodeID, DHT_ID_LENGTH));
+
+    auto node = std::make_shared<DHTNode>();
+    node->setIPAddress("192.168.2.1");
+    node->setPort(6999);
+    unsigned char buf[COMPACT_LEN_IPV6];
+    CPPUNIT_ASSERT_EQUAL(
+        COMPACT_LEN_IPV4,
+        bittorrent::packcompact(buf, node->getIPAddress(), node->getPort()));
+    rDict->put("nodes",
+               std::string(&node->getID()[0], &node->getID()[DHT_ID_LENGTH]) +
+                   std::string(&buf[0], &buf[COMPACT_LEN_IPV4]));
+    // A malformed token must not make the whole reply unusable.
+    rDict->put("token", Integer::g(6881));
+    dict.put("r", std::move(rDict));
+
+    auto r = factory->createResponseMessage("get_peers", &dict,
+                                            remoteNode_->getIPAddress(),
+                                            remoteNode_->getPort());
+    auto m = dynamic_cast<DHTGetPeersReplyMessage*>(r.get());
+
+    CPPUNIT_ASSERT(m);
+    CPPUNIT_ASSERT_EQUAL(std::string(), m->getToken());
+    CPPUNIT_ASSERT_EQUAL((size_t)1, m->getClosestKNodes().size());
+    CPPUNIT_ASSERT(*node == *m->getClosestKNodes()[0]);
   }
   catch (Exception& e) {
     CPPUNIT_FAIL(e.stackTrace());
