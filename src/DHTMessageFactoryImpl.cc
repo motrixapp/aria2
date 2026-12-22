@@ -445,12 +445,12 @@ DHTMessageFactoryImpl::createGetPeersReplyMessage(
       }
     }
   }
-  // Bootstrap routers can return nodes without an announce token.  Such a
-  // response is useful for traversal, but not for announcing ourselves.
-  // An explicitly supplied token must still be a string.
-  const String* token = rDict->containsKey(DHTGetPeersReplyMessage::TOKEN)
-                            ? getString(rDict, DHTGetPeersReplyMessage::TOKEN)
-                            : nullptr;
+  // Bootstrap routers can return nodes without an announce token, or with
+  // one that is not a string.  Either way the response is useful for
+  // traversal, but not for announcing ourselves: the token is left empty
+  // and DHTPeerLookupTask skips the announce.
+  const String* token =
+      downcast<String>(rDict->get(DHTGetPeersReplyMessage::TOKEN));
   return createGetPeersReplyMessage(remoteNode, std::move(nodes),
                                     std::move(peers), token ? token->s() : "",
                                     transactionID);

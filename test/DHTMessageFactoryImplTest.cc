@@ -21,6 +21,7 @@
 #include "DHTAnnouncePeerMessage.h"
 #include "DHTAnnouncePeerReplyMessage.h"
 #include "bencode2.h"
+#include "fmt.h"
 
 namespace aria2 {
 
@@ -37,6 +38,7 @@ class DHTMessageFactoryImplTest : public CppUnit::TestFixture {
   CPPUNIT_TEST(testCreateGetPeersReplyMessage6);
   CPPUNIT_TEST(testCreateGetPeersReplyMessageWithoutToken);
   CPPUNIT_TEST(testCreateGetPeersReplyMessageWithoutToken6);
+  CPPUNIT_TEST(testCreateGetPeersReplyMessageWithNonStringToken);
   CPPUNIT_TEST(testCreateGetPeersReplyMessageMalformed);
   CPPUNIT_TEST(testCreateAnnouncePeerMessage);
   CPPUNIT_TEST(testCreateAnnouncePeerReplyMessage);
@@ -88,8 +90,10 @@ public:
   void testCreateGetPeersReplyMessage6();
   void testCreateGetPeersReplyMessageWithoutToken();
   void testCreateGetPeersReplyMessageWithoutToken6();
+  void testCreateGetPeersReplyMessageWithNonStringToken();
   void testCreateGetPeersReplyMessageMalformed();
-  void checkGetPeersReplyWithoutToken(int family);
+  void checkGetPeersReplyWithoutUsableToken(int family,
+                                            std::unique_ptr<ValueBase> token);
   void testCreateAnnouncePeerMessage();
   void testCreateAnnouncePeerReplyMessage();
   void testReceivedErrorMessage();
@@ -409,7 +413,10 @@ void DHTMessageFactoryImplTest::testCreateGetPeersReplyMessage6()
   }
 }
 
-void DHTMessageFactoryImplTest::checkGetPeersReplyWithoutToken(int family)
+// A reply whose token is missing or not a string keeps its nodes and gets an
+// empty token, so that no announce_peer is sent to the replying node.
+void DHTMessageFactoryImplTest::checkGetPeersReplyWithoutUsableToken(
+    int family, std::unique_ptr<ValueBase> token)
 {
   factory = make_unique<DHTMessageFactoryImpl>(family);
   factory->setLocalNode(localNode);
@@ -427,6 +434,9 @@ void DHTMessageFactoryImplTest::checkGetPeersReplyWithoutToken(int family)
   auto reply = Dict::g();
   reply->put("id", String::g(remoteNodeID, DHT_ID_LENGTH));
   reply->put(family == AF_INET ? "nodes" : "nodes6", nodes);
+  if (token) {
+    reply->put("token", std::move(token));
+  }
   dict.put("r", std::move(reply));
 
   auto response = factory->createResponseMessage(
@@ -443,12 +453,21 @@ void DHTMessageFactoryImplTest::checkGetPeersReplyWithoutToken(int family)
 
 void DHTMessageFactoryImplTest::testCreateGetPeersReplyMessageWithoutToken()
 {
-  checkGetPeersReplyWithoutToken(AF_INET);
+  checkGetPeersReplyWithoutUsableToken(AF_INET, nullptr);
 }
 
 void DHTMessageFactoryImplTest::testCreateGetPeersReplyMessageWithoutToken6()
 {
-  checkGetPeersReplyWithoutToken(AF_INET6);
+  checkGetPeersReplyWithoutUsableToken(AF_INET6, nullptr);
+}
+
+void DHTMessageFactoryImplTest::
+    testCreateGetPeersReplyMessageWithNonStringToken()
+{
+  for (auto family : {AF_INET, AF_INET6}) {
+    checkGetPeersReplyWithoutUsableToken(family, Integer::g(1));
+    checkGetPeersReplyWithoutUsableToken(family, List::g());
+  }
 }
 
 void DHTMessageFactoryImplTest::testCreateGetPeersReplyMessageMalformed()
@@ -459,35 +478,30 @@ void DHTMessageFactoryImplTest::testCreateGetPeersReplyMessageMalformed()
     factory->setRoutingTable(routingTable.get());
     auto node = family == AF_INET ? remoteNode_.get() : remoteNode6_.get();
     auto nodesKey = family == AF_INET ? "nodes" : "nodes6";
-    for (int variant = 0; variant < 6; ++variant) {
+    for (int variant = 0; variant < 4; ++variant) {
       Dict dict;
       dict.put("t", String::g(transactionID, DHT_TRANSACTION_ID_LENGTH));
       dict.put("y", "r");
       auto reply = Dict::g();
       reply->put("id", String::g(remoteNodeID, DHT_ID_LENGTH));
       reply->put(nodesKey, "");
-      // All malformed cases have no token, except the wrong-type token cases.
       if (variant == 0) {
-        reply->put("token", Integer::g(1));
-      }
-      else if (variant == 1) {
-        reply->put("token", List::g());
-      }
-      else if (variant == 2) {
         reply->removeKey("id");
       }
-      else if (variant == 3) {
+      else if (variant == 1) {
         reply->put("id", std::string(DHT_ID_LENGTH - 1, 'x'));
       }
       else {
         auto len = DHT_ID_LENGTH + bittorrent::getCompactLength(family);
-        reply->put(nodesKey, std::string(variant == 4 ? len - 1 : len + 1, 'x'));
+        reply->put(nodesKey,
+                   std::string(variant == 2 ? len - 1 : len + 1, 'x'));
       }
       dict.put("r", std::move(reply));
-      CPPUNIT_ASSERT_THROW(factory->createResponseMessage(
-                               "get_peers", &dict, node->getIPAddress(),
-                               node->getPort()),
-                           RecoverableException);
+      CPPUNIT_ASSERT_THROW_MESSAGE(
+          fmt("family=%d variant=%d", family, variant),
+          factory->createResponseMessage("get_peers", &dict,
+                                         node->getIPAddress(), node->getPort()),
+          RecoverableException);
     }
   }
 }
