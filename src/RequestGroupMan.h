@@ -144,6 +144,8 @@ private:
   // without this, with `--force-save=true` the row outlives the in-memory
   // task and resurrects as a phantom on restart.
   Sqlite3SessionStore* sessionStore_ = nullptr;
+
+  const std::vector<int64_t>& stoppedHistory() const;
 #endif // HAVE_SQLITE3
 
   void formatDownloadResultFull(
@@ -278,7 +280,7 @@ public:
   std::vector<std::shared_ptr<DownloadResult>>
   getDownloadResultsRange(int offset, int num, bool desc) const;
 
-  // Returns the total count of completed download results (memory + DB).
+  // Returns the number of distinct stopped results visible to tellStopped.
   int64_t getDownloadResultsCount() const;
 
   std::shared_ptr<DownloadResult> findDownloadResult(a2_gid_t gid) const;

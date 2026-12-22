@@ -40,6 +40,7 @@
 #include <functional>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 
 #include <sqlite3.h>
 
@@ -139,7 +140,8 @@ const char* const kFetchByGidSql =
     "       in_memory, serialized, metadata_uri,"
     "       bt_name, bt_announce_list, bt_comment, bt_creation_date, bt_mode,"
     "       bt_is_private, bt_local_path, finished_at"
-    " FROM download_history WHERE gid = ? LIMIT 1";
+    " FROM download_history WHERE gid = ?"
+    " ORDER BY finished_at DESC, id DESC LIMIT 1";
 
 const char* const kSelectFilesSql =
     "SELECT file_index, path, length, selected"
@@ -571,7 +573,7 @@ void Sqlite3DownloadResultRepository::doInsert(
   const int64_t now = currentUnixMs();
   sqlite3* db = store_->raw();
 
-  store_->withTransaction([&]() {
+  store_->withHistoryTransaction([&]() {
     // Step 1: INSERT download_history
     StmtGuard hist;
     if (sqlite3_prepare_v2(db, kInsertHistorySql, -1, &hist.stmt, nullptr) !=
@@ -732,6 +734,90 @@ void Sqlite3DownloadResultRepository::doInsert(
   });
 }
 
+namespace {
+std::vector<std::pair<a2_gid_t, int64_t>> latestHistoryRows(sqlite3* db)
+{
+  StmtGuard stmt;
+  const char* sql =
+      "SELECT id, gid FROM download_history ORDER BY finished_at DESC, id DESC";
+  if (sqlite3_prepare_v2(db, sql, -1, &stmt.stmt, nullptr) != SQLITE_OK) {
+    throw DL_ABORT_EX(fmt("sqlite3-persistence: prepare stopped GIDs: %s",
+                          sqlite3_errmsg(db)));
+  }
+  std::unordered_set<a2_gid_t> seen;
+  std::vector<std::pair<a2_gid_t, int64_t>> rows;
+  int rc;
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    auto text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+    a2_gid_t gid;
+    if (text && GroupId::toNumericId(gid, text) == 0 &&
+        seen.insert(gid).second) {
+      rows.emplace_back(gid, sqlite3_column_int64(stmt, 0));
+    }
+  }
+  if (rc != SQLITE_DONE) {
+    throw DL_ABORT_EX(fmt("sqlite3-persistence: read stopped GIDs: %s",
+                          sqlite3_errmsg(db)));
+  }
+  return rows;
+}
+} // namespace
+
+const std::vector<int64_t>& Sqlite3DownloadResultRepository::stoppedRowIds(
+    std::vector<a2_gid_t> owners) const
+{
+  // data_version only changes on writes from *other* connections. Local
+  // progress saves are frequent and do not affect the stopped list.
+  const auto revision = store_->historyRevision();
+  const auto version = store_->queryPragma("data_version");
+  if (revision != stoppedRevision_ || version != stoppedVersion_) {
+    latestRows_ = latestHistoryRows(store_->raw());
+    stoppedRevision_ = revision;
+    stoppedVersion_ = version;
+  }
+  else if (owners == stoppedOwners_) {
+    return stoppedRowIds_;
+  }
+
+  // Waiting/active transitions only change visibility, not the DB ordering.
+  std::unordered_set<a2_gid_t> hidden(owners.begin(), owners.end());
+  stoppedRowIds_.clear();
+  for (const auto& row : latestRows_) {
+    if (hidden.empty() || !hidden.count(row.first)) {
+      stoppedRowIds_.push_back(row.second);
+    }
+  }
+  stoppedOwners_ = std::move(owners);
+  return stoppedRowIds_;
+}
+
+void Sqlite3DownloadResultRepository::appendStoppedRows(
+    std::vector<std::shared_ptr<DownloadResult>>& out,
+    const std::vector<int64_t>& ids) const
+{
+  if (ids.empty()) {
+    return;
+  }
+  auto* db = store_->raw();
+  StmtGuard stmt;
+  const auto sql = std::string(kSelectCols) + " WHERE h.id = ?";
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt.stmt, nullptr) != SQLITE_OK) {
+    throw DL_ABORT_EX(fmt("sqlite3-persistence: prepare stopped page: %s",
+                          sqlite3_errmsg(db)));
+  }
+  for (const auto id : ids) {
+    sqlite3_reset(stmt);
+    sqlite3_bind_int64(stmt, 1, id);
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+      throw DL_ABORT_EX(fmt("sqlite3-persistence: read stopped row: %s",
+                            sqlite3_errmsg(db)));
+    }
+    auto dr = rowToDr(stmt);
+    dr->fileEntries = loadFileEntriesForHistoryId(db, id);
+    out.push_back(std::move(dr));
+  }
+}
+
 int64_t Sqlite3DownloadResultRepository::countAll() const
 {
   sqlite3* db = store_->raw();
@@ -836,7 +922,7 @@ void Sqlite3DownloadResultRepository::trimToCap(int historyLimit,
 
   sqlite3* db = store_->raw();
 
-  store_->withTransaction([&]() {
+  store_->withHistoryTransaction([&]() {
     // Build the DELETE with an optional WHERE status != 'error' filter.
     std::ostringstream sqlOss;
     sqlOss << "DELETE FROM download_history WHERE id IN ("
@@ -926,7 +1012,7 @@ void Sqlite3DownloadResultRepository::forgetPendingResult(a2_gid_t gid)
 bool Sqlite3DownloadResultRepository::deleteByGid(a2_gid_t gid)
 {
   bool deleted = false;
-  store_->withTransaction([&]() {
+  store_->withHistoryTransaction([&]() {
     StmtGuard stmt;
     if (sqlite3_prepare_v2(store_->raw(), kDeleteByGidSql, -1, &stmt.stmt,
                            nullptr) != SQLITE_OK) {
@@ -949,7 +1035,7 @@ bool Sqlite3DownloadResultRepository::deleteByGid(a2_gid_t gid)
 
 void Sqlite3DownloadResultRepository::purgeAll()
 {
-  store_->withTransaction([&]() {
+  store_->withHistoryTransaction([&]() {
     if (sqlite3_exec(store_->raw(), "DELETE FROM download_history",
                      nullptr, nullptr, nullptr) != SQLITE_OK) {
       throw DL_ABORT_EX(
