@@ -1636,8 +1636,16 @@ GetGlobalStatRpcMethod::process(const RpcRequest& req, DownloadEngine* e)
   res->put(KEY_DOWNLOAD_SPEED, util::itos(ts.downloadSpeed));
   res->put(KEY_UPLOAD_SPEED, util::itos(ts.uploadSpeed));
   res->put(KEY_NUM_WAITING, util::uitos(rgman->getReservedGroups().size()));
-  res->put(KEY_NUM_STOPPED, util::uitos(rgman->getDownloadResults().size()));
-  res->put(KEY_NUM_STOPPED_TOTAL, util::uitos(rgman->getNumStoppedTotal()));
+  const auto stopped = rgman->getDownloadResultsCount();
+  uint64_t total = rgman->getNumStoppedTotal();
+#ifdef HAVE_SQLITE3
+  if (rgman->getRepository()) {
+    // With persistent history the list spans sessions, not just this run.
+    total = stopped;
+  }
+#endif
+  res->put(KEY_NUM_STOPPED, util::uitos(stopped));
+  res->put(KEY_NUM_STOPPED_TOTAL, util::uitos(total));
   res->put(KEY_NUM_ACTIVE, util::uitos(rgman->getRequestGroups().size()));
   return std::move(res);
 }

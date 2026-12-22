@@ -3174,10 +3174,13 @@ For information on the *secret* parameter, see :ref:`rpc_auth`.
   The response is an array of the same structs as returned by the
   :func:`aria2.tellStatus` method.
 
-  In SQLite3 persistence mode, the result list is the ordered union of
-  rows from the ``download_history`` table (oldest first) followed by
-  in-memory stopped entries (oldest first); pagination via *offset* and
-  *num* spans both sources seamlessly. DB-reconstructed entries include
+  In SQLite3 persistence mode, each stopped GID appears once. Active and
+  waiting downloads take precedence over their history. For stopped downloads
+  the in-memory result takes precedence over stored attempts. Otherwise the
+  latest stored attempt is used, with the higher row ID breaking ties.
+  Pagination applies after this selection, with database results followed
+  by in-memory results, oldest first within each source. Earlier attempts
+  are preserved in the database. DB-reconstructed entries include
   full ``files[].uris[]`` data from the ``download_history`` table.
   For BitTorrent records, the ``bittorrent.info`` struct contains only
   ``name``, ``announceList``, ``comment``, ``creationDate``, and
@@ -3446,6 +3449,11 @@ For information on the *secret* parameter, see :ref:`rpc_auth`.
   ``numStoppedTotal``
     The number of stopped downloads in the current session and *not*
     capped by the :option:`--max-download-result` option.
+
+  With :option:`--enable-sqlite3-persistence` enabled, both stopped counts
+  instead report the number of distinct downloads available through
+  :func:`aria2.tellStopped` across sessions, including retained database
+  results outside the in-memory window.
 
   **JSON-RPC Example**
   ::

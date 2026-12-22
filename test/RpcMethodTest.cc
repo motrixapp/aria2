@@ -1,6 +1,7 @@
 #include "RpcMethod.h"
 
 #include <cppunit/extensions/HelperMacros.h>
+#include <climits>
 #include <set>
 
 #include "DownloadEngine.h"
@@ -116,6 +117,7 @@ class RpcMethodTest : public CppUnit::TestFixture {
   CPPUNIT_TEST(testChangeOptionPersistsToDb);
   CPPUNIT_TEST(testChangePositionPersistsOrder);
   CPPUNIT_TEST(testAddUriPersistsTaskRow);
+  CPPUNIT_TEST(testTellStoppedUniqueHistory);
   CPPUNIT_TEST(testTellStoppedReadsBeyondMemoryCache);
   CPPUNIT_TEST(testTellStoppedAfterCascadedAddDownloadResult);
   CPPUNIT_TEST(testGetDownloadResultCount);
@@ -212,6 +214,7 @@ public:
   void testChangeOptionPersistsToDb();
   void testChangePositionPersistsOrder();
   void testAddUriPersistsTaskRow();
+  void testTellStoppedUniqueHistory();
   void testTellStoppedReadsBeyondMemoryCache();
   void testTellStoppedAfterCascadedAddDownloadResult();
   void testGetDownloadResultCount();
@@ -1976,6 +1979,134 @@ void RpcMethodTest::testAddUriPersistsTaskRow()
 #endif // HAVE_SQLITE3
 
 #ifdef HAVE_SQLITE3
+void RpcMethodTest::testTellStoppedUniqueHistory()
+{
+  const std::string path = A2_TEST_OUT_DIR "/tell_stopped_unique.db";
+  std::remove(path.c_str());
+  auto store = make_unique<Sqlite3PersistenceStore>(path);
+  store->open();
+  e_->setSqlite3Store(std::move(store));
+  Sqlite3DownloadResultRepository repo(e_->getSqlite3Store());
+  auto& manager = e_->getRequestGroupMan();
+  manager->setRepository(&repo);
+  manager->setMaxDownloadResult(2);
+  option_->put(PREF_SQLITE3_HISTORY_LIMIT, "-1");
+
+  auto stopped = [&](int offset, int num) {
+    TellStoppedRpcMethod method;
+    auto req = createReq(method.getMethodName());
+    req.params->append(Integer::g(offset));
+    req.params->append(Integer::g(num));
+    auto keys = List::g();
+    keys->append("gid");
+    req.params->append(std::move(keys));
+    auto result = method.execute(std::move(req), e_.get());
+    CPPUNIT_ASSERT_EQUAL(0, result.code);
+    const auto* list = downcast<List>(result.param);
+    CPPUNIT_ASSERT(list);
+    std::vector<std::string> ids;
+    for (auto& item : *list) {
+      ids.push_back(dictString(downcast<Dict>(item), "gid"));
+    }
+    return ids;
+  };
+  auto checkCounts = [&](int64_t expected) {
+    GetGlobalStatRpcMethod method;
+    auto result = method.execute(createReq(method.getMethodName()), e_.get());
+    CPPUNIT_ASSERT_EQUAL(0, result.code);
+    const auto* stats = downcast<Dict>(result.param);
+    CPPUNIT_ASSERT(stats);
+    CPPUNIT_ASSERT_EQUAL(util::itos(expected), dictString(stats, "numStopped"));
+    CPPUNIT_ASSERT_EQUAL(util::itos(expected),
+                         dictString(stats, "numStoppedTotal"));
+    CPPUNIT_ASSERT_EQUAL(expected, manager->getDownloadResultsCount());
+  };
+
+  // A database restored after restart may hold several attempts per GID.
+  auto a = createDownloadResult(error_code::TIME_OUT, "http://host/a");
+  auto b = createDownloadResult(error_code::FINISHED, "http://host/b");
+  repo.insert(a);
+  repo.insert(b);
+  a->result = error_code::FINISHED;
+  repo.insert(a);
+  CPPUNIT_ASSERT_EQUAL(
+      SQLITE_OK, sqlite3_exec(e_->getSqlite3Store()->raw(),
+                              "UPDATE download_history SET finished_at=1",
+                              nullptr, nullptr, nullptr));
+  const auto ga = a->gid->toHex();
+  const auto gb = b->gid->toHex();
+  using Ids = std::vector<std::string>;
+  CPPUNIT_ASSERT(stopped(0, 10) == Ids({gb, ga}));
+  CPPUNIT_ASSERT(stopped(-1, 10) == Ids({ga, gb}));
+  checkCounts(2);
+  const auto latest = repo.fetchByGid(a->gid->getNumericId());
+  CPPUNIT_ASSERT(latest);
+  CPPUNIT_ASSERT_EQUAL(error_code::FINISHED, latest->result);
+  CPPUNIT_ASSERT_EQUAL(error_code::FINISHED,
+                       manager->getDownloadResultsRange(-1, 1, true)[0]->result);
+
+  // An older history entry must not compete with a restored live owner.
+  auto waiting = std::make_shared<RequestGroup>(b->gid, option_);
+  manager->addReservedGroup(waiting);
+  CPPUNIT_ASSERT(stopped(0, 10) == Ids({ga}));
+  checkCounts(1);
+  manager->removeReservedGroup(waiting->getGID());
+
+  // The memory window shadows DB copies, including an older attempt of A.
+  auto c = createDownloadResult(error_code::FINISHED, "http://host/c");
+  const auto gc = c->gid->toHex();
+  manager->addDownloadResult(a);
+  manager->addDownloadResult(c);
+  checkCounts(3);
+  CPPUNIT_ASSERT(stopped(0, 2) == Ids({gb, ga}));
+  CPPUNIT_ASSERT(stopped(2, 2) == Ids({gc}));
+  CPPUNIT_ASSERT(stopped(-1, 2) == Ids({gc, ga}));
+  CPPUNIT_ASSERT(stopped(-2, 2) == Ids({ga, gb}));
+  CPPUNIT_ASSERT(stopped(-3, 2) == Ids({gb}));
+  CPPUNIT_ASSERT(stopped(INT_MIN, 1).empty());
+  CPPUNIT_ASSERT(stopped(INT_MAX, INT_MAX).empty());
+  CPPUNIT_ASSERT(stopped(1, INT_MAX) == Ids({ga, gc}));
+  CPPUNIT_ASSERT(stopped(0, 0).empty());
+  CPPUNIT_ASSERT_EQUAL(int64_t(5), repo.countAll());
+
+  // A cold history row deleted outside this connection also invalidates
+  // the cache, even though no memory owner changed.
+  sqlite3* writer = nullptr;
+  CPPUNIT_ASSERT_EQUAL(SQLITE_OK, sqlite3_open(path.c_str(), &writer));
+  const auto sql = "DELETE FROM download_history WHERE gid='" + gb + "'";
+  const auto rc = sqlite3_exec(writer, sql.c_str(), nullptr, nullptr, nullptr);
+  sqlite3_close(writer);
+  CPPUNIT_ASSERT_EQUAL(SQLITE_OK, rc);
+  checkCounts(2);
+  CPPUNIT_ASSERT(stopped(0, 10) == Ids({ga, gc}));
+  repo.insert(b);
+  checkCounts(3);
+
+  // Trimming the DB leaves memory-only results visible.
+  repo.trimToCap(0, false);
+  checkCounts(2);
+  CPPUNIT_ASSERT(stopped(0, 10) == Ids({ga, gc}));
+  manager->removeDownloadResult(a->gid->getNumericId());
+  checkCounts(1);
+  manager->purgeDownloadResult();
+  checkCounts(0);
+  manager->setRepository(nullptr);
+  // Without persistence the session total still includes evicted results.
+  manager->setMaxDownloadResult(1);
+  manager->addDownloadResult(a);
+  manager->addDownloadResult(c);
+  CPPUNIT_ASSERT(stopped(-1, 10) == Ids({gc}));
+  GetGlobalStatRpcMethod stats;
+  auto res = stats.execute(createReq(stats.getMethodName()), e_.get());
+  CPPUNIT_ASSERT_EQUAL(0, res.code);
+  const auto* dict = downcast<Dict>(res.param);
+  CPPUNIT_ASSERT(dict);
+  CPPUNIT_ASSERT_EQUAL(std::string("1"), dictString(dict, "numStopped"));
+  CPPUNIT_ASSERT_EQUAL(std::string("4"), dictString(dict, "numStoppedTotal"));
+  e_->getSqlite3Store()->finalCheckpointAndClose();
+  std::remove(path.c_str());
+}
+
 void RpcMethodTest::testTellStoppedReadsBeyondMemoryCache()
 {
   std::string dbPath =
@@ -2056,6 +2187,7 @@ void RpcMethodTest::testTellStoppedAfterCascadedAddDownloadResult()
       e_->getSqlite3Store());
   e_->getRequestGroupMan()->setRepository(repo.get());
 
+  option_->put(PREF_SQLITE3_HISTORY_LIMIT, "-1");
   // Build a real DownloadResult and call addDownloadResult to trigger the
   // Phase C cascade (push to mem AND insert to DB). This replicates the
   // live scenario where mem holds the GroupId slot while the DB has the
@@ -2071,8 +2203,7 @@ void RpcMethodTest::testTellStoppedAfterCascadedAddDownloadResult()
   dr->numPieces = 1;
   dr->pieceLength = 1024;
   e_->getRequestGroupMan()->addDownloadResult(dr);
-  // dr stays alive: mem holds it via downloadResults_ AND we hold a
-  // shared_ptr in this scope. The slot is owned.
+  CPPUNIT_ASSERT_EQUAL(int64_t(1), repo->countAll());
 
   TellStoppedRpcMethod m;
   auto req = createReq(TellStoppedRpcMethod::getMethodName());
@@ -2083,27 +2214,13 @@ void RpcMethodTest::testTellStoppedAfterCascadedAddDownloadResult()
 
   const List* list = downcast<List>(res.param.get());
   CPPUNIT_ASSERT(list != nullptr);
-  // At least one entry expected (the cascaded DR). Both mem and DB-
-  // reconstructed (transient gid) paths must serialize without crashing.
-  CPPUNIT_ASSERT(list->size() >= 1);
-
-  // Verify the entry has a non-null gid that matches the historical hex
-  // when stringified.
-  std::string expectedHex = GroupId::toHex(dr->gid->getNumericId());
-  bool foundDbEntry = false;
-  for (auto& v : *list) {
-    if (auto* d = downcast<Dict>(v)) {
-      if (auto* g = downcast<String>(d->get("gid"))) {
-        if (g->s() == expectedHex) {
-          foundDbEntry = true;
-          break;
-        }
-      }
-    }
-  }
-  CPPUNIT_ASSERT(foundDbEntry);
+  CPPUNIT_ASSERT_EQUAL(size_t(1), list->size());
+  const auto* entry = downcast<Dict>(list->get(0));
+  CPPUNIT_ASSERT(entry);
+  CPPUNIT_ASSERT_EQUAL(dr->gid->toHex(), dictString(entry, "gid"));
 
   e_->getRequestGroupMan()->setRepository(nullptr);
+  e_->getSqlite3Store()->finalCheckpointAndClose();
   std::remove(dbPath.c_str());
   std::remove((dbPath + "-wal").c_str());
   std::remove((dbPath + "-shm").c_str());

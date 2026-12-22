@@ -43,6 +43,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "GroupId.h"
@@ -103,6 +104,13 @@ public:
   std::vector<a2_gid_t> pendingGids() const;
   void forgetPendingResults() { pendingHistoryWrites_.clear(); }
 
+  // Newest first, one entry per GID, excluding owners still in the engine.
+  // Cache identifiers only. Hydrate just the requested page in its selected order.
+  const std::vector<int64_t>&
+  stoppedRowIds(std::vector<a2_gid_t> owners) const;
+  void appendStoppedRows(std::vector<std::shared_ptr<DownloadResult>>& out,
+                         const std::vector<int64_t>& ids) const;
+
   // Returns total count of rows in download_history.
   int64_t countAll() const;
 
@@ -134,6 +142,12 @@ private:
   void doInsert(const std::shared_ptr<DownloadResult>& dr);
 
   Sqlite3PersistenceStore* store_;
+  // Latest (GID, row ID) pairs, then the subset not shadowed by live owners.
+  mutable std::vector<std::pair<a2_gid_t, int64_t>> latestRows_;
+  mutable std::vector<int64_t> stoppedRowIds_;
+  mutable std::vector<a2_gid_t> stoppedOwners_;
+  mutable uint64_t stoppedRevision_ = 0;
+  mutable std::string stoppedVersion_;
 
   // Pending writes that failed a previous insert attempt.
   std::deque<std::shared_ptr<DownloadResult>> pendingHistoryWrites_;

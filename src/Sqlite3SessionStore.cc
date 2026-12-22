@@ -798,7 +798,7 @@ void Sqlite3SessionStore::constrainHttpRetryOptions(Option& option)
 void Sqlite3SessionStore::commitHttpRetry(
     const std::shared_ptr<RequestGroup>& rg)
 {
-  store_->withTransaction([&]() {
+  store_->withHistoryTransaction([&]() {
     upsertTask(rg, true, true);
     StmtGuard stmt;
     if (sqlite3_prepare_v2(store_->raw(),
@@ -839,7 +839,7 @@ void Sqlite3SessionStore::purgeStoppedTasks(
     const std::vector<a2_gid_t>& liveGids,
     const std::vector<a2_gid_t>& stoppedGids)
 {
-  store_->withTransaction([&]() {
+  store_->withHistoryTransaction([&]() {
     auto* db = store_->raw();
     if (sqlite3_exec(
             db,

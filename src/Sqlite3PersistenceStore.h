@@ -62,6 +62,15 @@ public:
   std::string queryPragma(const std::string& name) const;
   void withTransaction(const std::function<void()>& fn);
 
+  // All local download_history mutations, including retry and purge, use
+  // this transaction. Checkpoint and task writes must not invalidate history.
+  void withHistoryTransaction(const std::function<void()>& fn)
+  {
+    withTransaction(fn);
+    ++historyRevision_;
+  }
+  uint64_t historyRevision() const { return historyRevision_; }
+
   sqlite3* raw() const { return db_; }
   const std::string& path() const { return dbPath_; }
 
@@ -72,6 +81,7 @@ private:
   std::string dbPath_;
   sqlite3* db_;
   uint64_t commitCounter_;
+  uint64_t historyRevision_ = 0;
 };
 
 } // namespace aria2

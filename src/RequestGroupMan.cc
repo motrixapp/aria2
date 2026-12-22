@@ -1217,6 +1217,26 @@ void RequestGroupMan::purgeDownloadResult()
   unfinishedDownloadResults_.clear();
 }
 
+#ifdef HAVE_SQLITE3
+const std::vector<int64_t>& RequestGroupMan::stoppedHistory() const
+{
+  // Historical attempts must not shadow an active, waiting or cached GID.
+  std::vector<a2_gid_t> owners;
+  owners.reserve(requestGroups_.size() + reservedGroups_.size() +
+                 downloadResults_.size());
+  for (const auto& group : requestGroups_) {
+    owners.push_back(group->getGID());
+  }
+  for (const auto& group : reservedGroups_) {
+    owners.push_back(group->getGID());
+  }
+  for (const auto& result : downloadResults_) {
+    owners.push_back(result->gid->getNumericId());
+  }
+  return repo_->stoppedRowIds(std::move(owners));
+}
+#endif
+
 std::vector<std::shared_ptr<DownloadResult>>
 RequestGroupMan::getDownloadResultsRange(int offset, int num, bool desc) const
 {
@@ -1225,114 +1245,48 @@ RequestGroupMan::getDownloadResultsRange(int offset, int num, bool desc) const
     return result;
   }
 
-  // Snapshot memory list (oldest-first, as stored).
-  std::vector<std::shared_ptr<DownloadResult>> mem;
-  mem.reserve(downloadResults_.size());
-  for (auto& dr : downloadResults_) {
-    mem.push_back(dr);
+  // ASC starts in history, DESC starts in RAM. Normalize the offset before
+  // slicing either source, widening before negating INT_MIN.
+  const int64_t memory = downloadResults_.size();
+  const int64_t skip = desc ? -static_cast<int64_t>(offset) - 1 : offset;
+  if (skip < 0) {
+    return result;
   }
-  const int M = static_cast<int>(mem.size());
-
+  const auto appendMemory = [&](int64_t start) {
+    for (auto i = start; i < memory && result.size() < static_cast<size_t>(num);
+         ++i) {
+      result.push_back(downloadResults_[desc ? memory - 1 - i : i]);
+    }
+  };
+  if (desc) {
+    appendMemory(skip);
+  }
+  int64_t historySize = 0;
 #ifdef HAVE_SQLITE3
-  int D = 0;
-  if (repo_) {
+  if (repo_ && result.size() < static_cast<size_t>(num)) {
     try {
-      D = static_cast<int>(repo_->countAll());
+      const auto& history = stoppedHistory();
+      historySize = history.size();
+      const auto start = desc ? std::max<int64_t>(0, skip - memory) : skip;
+      const int64_t needed = num - static_cast<int64_t>(result.size());
+      std::vector<int64_t> ids;
+      for (auto i = start; i < historySize && i < start + needed; ++i) {
+        ids.push_back(history[desc ? i : historySize - 1 - i]);
+      }
+      repo_->appendStoppedRows(result, ids);
     }
-    catch (Exception& ex) {
-      A2_LOG_ERROR_EX("sqlite3-persistence: countAll failed in tellStopped; "
-                      "degrading to memory-only",
+    catch (RecoverableException& ex) {
+      A2_LOG_ERROR_EX("sqlite3-persistence: tellStopped falling back to RAM",
                       ex);
+      result.clear();
+      appendMemory(skip);
+      return result;
     }
   }
-#else
-  const int D = 0;
 #endif
-
   if (!desc) {
-    // ASC slice (offset >= 0 by contract)
-    int off = (offset < 0) ? 0 : offset;
-    if (off >= D + M) {
-      return result;
-    }
-    if (off < D) {
-#ifdef HAVE_SQLITE3
-      if (repo_) {
-        try {
-          result = repo_->range(off, num, /*desc=*/false);
-        }
-        catch (RecoverableException& ex) {
-          A2_LOG_ERROR_EX("sqlite3-persistence: tellStopped DB read failed; "
-                          "degrading to memory-only",
-                          ex);
-          result.clear();
-        }
-      }
-#endif
-      if (static_cast<int>(result.size()) < num) {
-        int needed = num - static_cast<int>(result.size());
-        for (int i = 0; i < needed && i < M; ++i) {
-          result.push_back(mem[i]);
-        }
-      }
-    }
-    else {
-      // off >= D: slice purely from memory
-      int memOff = off - D;
-      int end = std::min(memOff + num, M);
-      for (int i = memOff; i < end; ++i) {
-        result.push_back(mem[i]);
-      }
-    }
+    appendMemory(std::max<int64_t>(0, skip - historySize));
   }
-  else {
-    // DESC slice (offset < 0)
-    int abs_off = -offset - 1;
-    if (abs_off < 0 || abs_off >= M + D) {
-      return result;
-    }
-    if (abs_off < M) {
-      // Take from tail of mem (newest-first)
-      int start = M - 1 - abs_off;
-      int end = std::max(start - num + 1, 0);
-      for (int i = start; i >= end; --i) {
-        result.push_back(mem[i]);
-      }
-      if (static_cast<int>(result.size()) < num) {
-        int needed = num - static_cast<int>(result.size());
-#ifdef HAVE_SQLITE3
-        if (repo_) {
-          try {
-            auto more = repo_->range(0, needed, /*desc=*/true);
-            for (auto& dr : more) {
-              result.push_back(dr);
-            }
-          }
-          catch (RecoverableException& ex) {
-            A2_LOG_ERROR_EX("sqlite3-persistence: tellStopped DB read failed; "
-                            "degrading to memory-only",
-                            ex);
-          }
-        }
-#endif
-      }
-    }
-    else {
-#ifdef HAVE_SQLITE3
-      if (repo_) {
-        try {
-          int dbOff = abs_off - M;
-          result = repo_->range(dbOff, num, /*desc=*/true);
-        }
-        catch (RecoverableException& ex) {
-          A2_LOG_ERROR_EX(
-              "sqlite3-persistence: tellStopped DB read failed", ex);
-        }
-      }
-#endif
-    }
-  }
-
   return result;
 }
 
@@ -1342,10 +1296,10 @@ int64_t RequestGroupMan::getDownloadResultsCount() const
 #ifdef HAVE_SQLITE3
   if (repo_) {
     try {
-      count += repo_->countAll();
+      count += stoppedHistory().size();
     }
     catch (RecoverableException& ex) {
-      A2_LOG_ERROR_EX("sqlite3-persistence: countAll failed", ex);
+      A2_LOG_ERROR_EX("sqlite3-persistence: count stopped results failed", ex);
     }
   }
 #endif
