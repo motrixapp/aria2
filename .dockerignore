@@ -16,6 +16,8 @@ android-out/
 .github/
 docs/
 .superpowers/
+AGENTS.md
+.agents/
 .claude/
 
 # Editor / OS / dependency noise

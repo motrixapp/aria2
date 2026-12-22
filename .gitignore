@@ -49,12 +49,7 @@ build-*/
 docs/
 build/
 
-# Claude Code
-# Track team-shared config, ignore personal/ephemeral data
-.claude/*
-!.claude/rules/
-!.claude/settings.json
-!.claude/launch.json
-.claude/settings.local.json
-.claude/worktrees/
-.claude/projects/
+# Track shared rules and keep local agent state private.
+.agents/*
+!.agents/rules/
+.claude/
