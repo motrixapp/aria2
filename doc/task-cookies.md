@@ -108,6 +108,16 @@ continues its original file/checkpoint with its retained request and scoped jar.
 It commits the resumed task and retires stale error history before queueing it.
 Repeated calls acknowledge an already running or completed matching task.
 
+By default, retry keeps the saved proxy settings. When the original task
+inherited the global proxy, the client can request
+`retryHttpDownloadV1(gid, originalUri, outputPath, "current-global-proxy")`.
+The engine then applies the current HTTP and HTTPS proxy endpoints, credentials,
+bypass list and proxy method together before committing the retry. This also
+handles switching to a direct connection. A custom `Proxy-Authorization`
+header prevents switching routes. Omit the fourth argument for explicit task
+proxies and for tasks whose original proxy policy is unknown. Engines through
+`1.37.0-motrix.29` ignore the fourth argument and keep the saved route.
+
 Retry requires a retained historical resource identity and checkpoint. It never
 uses a newly captured ETag to validate old bytes. Missing cookies, missing
 checkpoints, changed source/path, changed resources and unsupported Range
