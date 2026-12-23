@@ -71,6 +71,22 @@ async function interrupted(engine, jar = cookies, options = {}, responseOptions 
 const availability = (e, task) => e.rpc.call('aria2.getHttpRetryStatusV1', [task.gid, task.uri, task.file])
 const retry = (e, task) => e.rpc.call('aria2.retryHttpDownloadV1', [task.gid, task.uri, task.file])
 
+async function proxyFixture(t, name, hits) {
+  const proxy = createServer((req, res) => {
+    const url = new URL(req.url)
+    if (url.origin !== base) return res.writeHead(403).end()
+    hits.push({ name, auth: Boolean(req.headers['proxy-authorization']), range: req.headers.range })
+    req.url = url.pathname
+    server.emit('request', req, res)
+  })
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    proxy.closeAllConnections()
+    proxy.close()
+  })
+  return `http://127.0.0.1:${proxy.address().port}`
+}
+
 describe('HTTP retry preserves the original task and resource', { concurrency: false }, () => {
   before(async () => {
     root = await mkdtemp(path.join(tmpdir(), 'aria2-http-retry-'))
@@ -97,6 +113,9 @@ describe('HTTP retry preserves the original task and resource', { concurrency: f
       if (state.drop) {
         res.write(body.subarray(0, 512 * 1024))
         setTimeout(() => res.destroy(), 100)
+      } else if (state.releaseBody) {
+        res.write(body.subarray(0, 8192))
+        state.releaseBody.then(() => res.end(body.subarray(8192)))
       } else res.end(body)
     })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -140,6 +159,107 @@ describe('HTTP retry preserves the original task and resource', { concurrency: f
       assert.deepEqual(await readFile(task.file), payload)
     })
   }
+
+  for (const restart of [false, true]) {
+    it(`uses the current global proxy on request without replaying old proxy credentials (restart=${restart})`, async t => {
+      const hits = []
+      const firstProxy = await proxyFixture(t, 'old', hits)
+      const nextProxy = await proxyFixture(t, 'new', hits)
+      const e = await engine(t)
+      await e.rpc.call('aria2.changeGlobalOption', [{
+        'all-proxy': firstProxy, 'all-proxy-user': 'initial',
+        'all-proxy-passwd': 'synthetic', 'no-proxy': '',
+      }])
+      const task = await interrupted(e)
+      assert.ok(hits.length && hits.every(h => h.name === 'old' && h.auth))
+      let current = e
+      if (restart) {
+        await e.stop()
+        current = await engine(t, e.dir)
+        assert.equal((await current.rpc.tellStatus(task.gid)).status, 'paused')
+      }
+      await current.rpc.call('aria2.changeGlobalOption', [{
+        'all-proxy': nextProxy, 'all-proxy-user': '', 'all-proxy-passwd': '',
+      }])
+      task.state.drop = false
+      hits.length = 0
+      const args = [task.gid, task.uri, task.file, 'current-global-proxy']
+      assert.equal(await current.rpc.call('aria2.retryHttpDownloadV1', args), task.gid)
+      await until(() => current.rpc.tellStatus(task.gid), s => s.status === 'complete')
+      assert.ok(hits.length && hits.every(h => h.name === 'new' && !h.auth), JSON.stringify(hits))
+      assert.ok(hits.some(h => /^bytes=[1-9]\d*-/.test(h.range ?? '')))
+      assert.deepEqual(await readFile(task.file), payload)
+    })
+  }
+
+  it('keeps the explicit task proxy by default and rejects invalid retry modes', async t => {
+    const hits = []
+    const explicit = await proxyFixture(t, 'task', hits)
+    const e = await engine(t)
+    const task = await interrupted(e, [], { 'all-proxy': explicit, 'no-proxy': '' })
+    await e.rpc.call('aria2.changeGlobalOption', [{ 'all-proxy': await proxyFixture(t, 'global', hits) }])
+    task.state.drop = false
+    hits.length = 0
+    await assert.rejects(e.rpc.call('aria2.retryHttpDownloadV1',
+      [task.gid, task.uri, task.file, 'unknown']), /Invalid HTTP retry proxy mode/)
+    assert.deepEqual(await readFile(task.file), task.before)
+    assert.equal(await retry(e, task), task.gid)
+    await until(() => e.rpc.tellStatus(task.gid), s => s.status === 'complete')
+    assert.ok(hits.length && hits.every(h => h.name === 'task'))
+    assert.deepEqual(await readFile(task.file), payload)
+  })
+
+  it('respects a new bypass list without touching the old proxy', async t => {
+    const hits = []
+    const proxy = await proxyFixture(t, 'old', hits)
+    const e = await engine(t)
+    await e.rpc.call('aria2.changeGlobalOption', [{ 'all-proxy': proxy, 'no-proxy': '' }])
+    const task = await interrupted(e)
+    assert.ok(hits.length)
+    hits.length = 0
+    task.state.drop = false
+    await e.rpc.call('aria2.changeGlobalOption', [{ 'no-proxy': '127.0.0.1' }])
+    await e.rpc.call('aria2.retryHttpDownloadV1', [task.gid, task.uri, task.file, 'current-global-proxy'])
+    await until(() => e.rpc.tellStatus(task.gid), s => s.status === 'complete')
+    assert.deepEqual(hits, [])
+    assert.deepEqual(await readFile(task.file), payload)
+  })
+
+  it('does not send a custom proxy authorization header over a new route', async t => {
+    const hits = []
+    const e = await engine(t)
+    const task = await interrupted(e, [], { header: ['pRoXy-AuThOrIzAtIoN: Basic synthetic'] })
+    await e.rpc.call('aria2.changeGlobalOption', [{ 'all-proxy': await proxyFixture(t, 'new', hits) }])
+    await assert.rejects(e.rpc.call('aria2.retryHttpDownloadV1',
+      [task.gid, task.uri, task.file, 'current-global-proxy']), /retained proxy authorization/)
+    assert.deepEqual(hits, [])
+    assert.deepEqual(await readFile(task.file), task.before)
+    assert.equal((await availability(e, task)).available, 'true')
+  })
+
+  it('restores the paused proxy and credentials if committing the new route fails', async t => {
+    const hits = []
+    const old = await proxyFixture(t, 'old', hits)
+    const e = await engine(t)
+    await e.rpc.call('aria2.changeGlobalOption', [{
+      'all-proxy': old, 'all-proxy-user': 'initial', 'all-proxy-passwd': 'synthetic',
+    }])
+    const task = await interrupted(e)
+    await e.stop()
+    const next = await engine(t, e.dir)
+    hits.length = 0
+    task.state.drop = false
+    sql(next, "CREATE TRIGGER reject_route BEFORE UPDATE ON task BEGIN SELECT RAISE(FAIL, 'synthetic transaction failure'); END")
+    await assert.rejects(next.rpc.call('aria2.retryHttpDownloadV1',
+      [task.gid, task.uri, task.file, 'current-global-proxy']), /UPSERT task failed/)
+    assert.equal((await next.rpc.tellStatus(task.gid)).status, 'paused')
+    assert.deepEqual(hits, [])
+    assert.deepEqual(await readFile(task.file), task.before)
+    sql(next, 'DROP TRIGGER reject_route')
+    await retry(next, task)
+    await until(() => next.rpc.tellStatus(task.gid), s => s.status === 'complete')
+    assert.ok(hits.length && hits.every(h => h.name === 'old' && h.auth))
+  })
 
   for (const mutation of ['etag', 'range', 'redirect']) {
     it(`refuses ${mutation} changes without altering retained bytes`, async t => {
@@ -371,7 +491,12 @@ describe('HTTP retry preserves the original task and resource', { concurrency: f
     const targetPath = `/cdn-dynamic-${++serial}`
     const sourcePath = `/redirect-dynamic-${++serial}`
     let tokenSeq = 0
-    const targetState = { drop: false, etag: '"cdn-stable-v1"', body: payload }
+    // On loopback the first response can finish before the other sockets open.
+    // Keep it in flight until we actually observe concurrent ranged requests.
+    const gate = Promise.withResolvers()
+    const targetState = {
+      drop: false, etag: '"cdn-stable-v1"', body: payload, releaseBody: gate.promise,
+    }
     routes.set(targetPath, targetState)
     routes.set(sourcePath, { redirect: () => `${base}${targetPath}?token=${++tokenSeq}` })
 
@@ -384,6 +509,13 @@ describe('HTTP retry preserves the original task and resource', { concurrency: f
       'max-connection-per-server': '8',
       'min-split-size': '1M',
     }])
+    try {
+      await until(() => requests.slice(mark).filter(
+        r => r.path.startsWith(`${targetPath}?token=`) && r.range
+      ).length, count => count >= 2, 5000)
+    } finally {
+      gate.resolve()
+    }
     await until(() => e.rpc.tellStatus(gid), s => s.status === 'complete')
     assert.deepEqual(await readFile(file), payload)
     // 验证同一下载确实发起了多次不同动态重定向目标的并发分片请求，而非退化为单连接

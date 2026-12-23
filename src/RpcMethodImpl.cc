@@ -1740,6 +1740,42 @@ std::string httpRetryPath(std::string value)
 #  endif
   return value;
 }
+
+void useCurrentHttpProxy(Option& task, const Option& global)
+{
+  // A retained request contains a snapshot of the old global options.
+  // Replace the entire proxy policy together, including cleared credentials.
+  const PrefPtr prefs[] = {
+      PREF_ALL_PROXY,   PREF_ALL_PROXY_USER,   PREF_ALL_PROXY_PASSWD,
+      PREF_HTTP_PROXY,  PREF_HTTP_PROXY_USER,  PREF_HTTP_PROXY_PASSWD,
+      PREF_HTTPS_PROXY, PREF_HTTPS_PROXY_USER, PREF_HTTPS_PROXY_PASSWD,
+      PREF_NO_PROXY,    PREF_PROXY_METHOD,
+  };
+  if (std::all_of(std::begin(prefs), std::end(prefs), [&](PrefPtr pref) {
+        return task.get(pref) == global.get(pref) &&
+               task.defined(pref) == global.defined(pref);
+      })) {
+    return;
+  }
+
+  // A manually supplied proxy header belongs to the original route.
+  std::istringstream headers(task.get(PREF_HEADER));
+  std::string line;
+  while (std::getline(headers, line)) {
+    if (util::strieq(util::strip(line.substr(0, line.find(':'))),
+                     "Proxy-Authorization")) {
+      throw DL_ABORT_EX("Cannot move a retained proxy authorization header");
+    }
+  }
+  for (auto pref : prefs) {
+    if (global.defined(pref)) {
+      task.put(pref, global.get(pref));
+    }
+    else {
+      task.removeLocal(pref);
+    }
+  }
+}
 } // namespace
 
 std::unique_ptr<ValueBase>
@@ -1764,6 +1800,10 @@ RetryHttpDownloadV1RpcMethod::process(const RpcRequest& req, DownloadEngine* e)
   auto gid = httpRetryGid(checkRequiredParam<String>(req, 0)->s());
   const auto& source = checkRequiredParam<String>(req, 1)->s();
   const auto output = httpRetryPath(checkRequiredParam<String>(req, 2)->s());
+  const auto* mode = checkParam<String>(req, 3);
+  if (mode && mode->s() != "current-global-proxy") {
+    throw DL_ABORT_EX("Invalid HTTP retry proxy mode");
+  }
   const auto candidate = inspectHttpRetry(e, gid, source, output, true);
   if (candidate.reason == "already-complete")
     return createGIDResponse(gid);
@@ -1778,9 +1818,12 @@ RetryHttpDownloadV1RpcMethod::process(const RpcRequest& req, DownloadEngine* e)
   }
   const bool paused = group->isPauseRequested();
   const Option previousOptions(*group->getOption());
-  Sqlite3SessionStore::constrainHttpRetryOptions(*group->getOption());
-  group->setPauseRequested(false);
   try {
+    if (mode) {
+      useCurrentHttpProxy(*group->getOption(), *e->getOption());
+    }
+    Sqlite3SessionStore::constrainHttpRetryOptions(*group->getOption());
+    group->setPauseRequested(false);
     e->getSqlite3SessionStore()->commitHttpRetry(group);
   }
   catch (...) {
