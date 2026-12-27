@@ -1743,6 +1743,17 @@ std::string httpRetryPath(std::string value)
 
 void useCurrentHttpProxy(Option& task, const Option& global)
 {
+  // Restore fills omitted options from the current global policy. Even if
+  // the effective options match, a custom header belongs to the old route.
+  std::istringstream headers(task.get(PREF_HEADER));
+  std::string line;
+  while (std::getline(headers, line)) {
+    if (util::strieq(util::strip(line.substr(0, line.find(':'))),
+                     "Proxy-Authorization")) {
+      throw DL_ABORT_EX("Cannot move a retained proxy authorization header");
+    }
+  }
+
   // A retained request contains a snapshot of the old global options.
   // Replace the entire proxy policy together, including cleared credentials.
   const PrefPtr prefs[] = {
@@ -1758,15 +1769,6 @@ void useCurrentHttpProxy(Option& task, const Option& global)
     return;
   }
 
-  // A manually supplied proxy header belongs to the original route.
-  std::istringstream headers(task.get(PREF_HEADER));
-  std::string line;
-  while (std::getline(headers, line)) {
-    if (util::strieq(util::strip(line.substr(0, line.find(':'))),
-                     "Proxy-Authorization")) {
-      throw DL_ABORT_EX("Cannot move a retained proxy authorization header");
-    }
-  }
   for (auto pref : prefs) {
     if (global.defined(pref)) {
       task.put(pref, global.get(pref));

@@ -225,6 +225,23 @@ describe('HTTP retry preserves the original task and resource', { concurrency: f
     assert.deepEqual(await readFile(task.file), payload)
   })
 
+  it('rejects proxy refresh with a custom authorization header even when options match', async t => {
+    const e = await engine(t)
+    const task = await interrupted(e, [], { header: ['Proxy-Authorization: Basic synthetic'] })
+    // Restoring a task can fill omitted options from the current global policy.
+    // Equal effective options cannot establish the original route.
+    const mark = requests.length
+    await assert.rejects(e.rpc.call('aria2.retryHttpDownloadV1',
+      [task.gid, task.uri, task.file, 'current-global-proxy']), /retained proxy authorization/)
+    assert.equal(requests.length, mark)
+    assert.deepEqual(await readFile(task.file), task.before)
+    assert.equal((await availability(e, task)).available, 'true')
+    task.state.drop = false
+    assert.equal(await retry(e, task), task.gid)
+    await until(() => e.rpc.tellStatus(task.gid), s => s.status === 'complete')
+    assert.deepEqual(await readFile(task.file), payload)
+  })
+
   it('does not send a custom proxy authorization header over a new route', async t => {
     const hits = []
     const e = await engine(t)

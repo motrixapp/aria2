@@ -91,7 +91,8 @@ HTTP 任务设置 `http-resume-context=true`。引擎会在首次写入下载内
 重试默认保留已保存的代理设置。如果原任务继承全局代理，客户端可调用
 `retryHttpDownloadV1(gid, originalUri, outputPath, "current-global-proxy")`。
 引擎会在提交重试前一并应用当前 HTTP 和 HTTPS 代理地址、凭证、绕过列表和代理方式，
-也支持切回直连。请求包含自定义 `Proxy-Authorization` 头时，不能切换代理。
+也支持切回直连。如果请求含有自定义 `Proxy-Authorization` 头，即使恢复出的代理配置
+与当前设置相同，引擎也会拒绝这种重试模式。
 任务单独指定了代理或无法确认原代理设置来源时，应省略第四个参数。
 `1.37.0-motrix.29` 及更早版本的引擎会忽略第四个参数，继续使用原代理设置。
 
