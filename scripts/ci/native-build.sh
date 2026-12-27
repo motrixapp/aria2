@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Used only by ci.yml. Release builds use their own pinned toolchains.
+set -euo pipefail
+
+case "$COMPILER" in
+  clang)    cxx=clang++ ;;
+  clang-*)  cxx="clang++-${COMPILER#clang-}" ;;
+  gcc-*)    cxx="g++-${COMPILER#gcc-}" ;;
+  *) echo "Unknown compiler: $COMPILER" >&2; exit 1 ;;
+esac
+
+# Homebrew CppUnit targets libc++. The supplementary macOS GNU build
+# uses libstdc++ and runs the executable contracts instead of linking it.
+mac_gnu=false
+if [[ $RUNNER_OS == macOS && $COMPILER == gcc-* ]]; then
+  mac_gnu=true
+fi
+
+case "$TLS_BACKEND" in
+  openssl) tls_dev=libssl-dev; flags=(--with-openssl --without-gnutls) ;;
+  gnutls)  tls_dev=libgnutls28-dev; flags=(--with-gnutls --without-openssl) ;;
+  *) echo "Unknown TLS backend: $TLS_BACKEND" >&2; exit 1 ;;
+esac
+case "$BT_MODE" in
+  without-bt) flags+=(--disable-bittorrent) ;;
+  with-bt) ;;
+  *) echo "Unknown BitTorrent mode: $BT_MODE" >&2; exit 1 ;;
+esac
+
+case "$1" in
+  setup)
+    if [[ $RUNNER_OS == Linux ]]; then
+      packages=(autoconf automake autopoint libtool pkg-config ccache
+                "$tls_dev" libc-ares-dev libsqlite3-dev libssh2-1-dev
+                libcppunit-dev libexpat1-dev zlib1g-dev)
+      # Use the versioned compilers from the runner image when present.
+      if ! command -v "$cxx" >/dev/null; then
+        if [[ $COMPILER == gcc-* ]]; then
+          packages+=("$cxx")
+        else
+          packages+=("$COMPILER")
+        fi
+      fi
+      if [[ $COMPILER == clang-* ]]; then
+        runtime=$("$COMPILER" --print-file-name="libclang_rt.asan-$(uname -m).a" 2>/dev/null || true)
+        if [[ ! -f $runtime ]]; then
+          packages+=("libclang-rt-${COMPILER#clang-}-dev")
+        fi
+      fi
+      sudo apt-get -o Acquire::Retries=3 update
+      sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${packages[@]}"
+    else
+      packages=(gettext openssl@3 libssh2 c-ares sqlite3 autoconf automake pkg-config libtool ccache)
+      if ! "$mac_gnu"; then
+        packages+=(cppunit)
+      fi
+      HOMEBREW_NO_AUTO_UPDATE=1 brew install "${packages[@]}"
+      brew_gettext=$(brew --prefix gettext)
+      echo "$brew_gettext/bin" >> "$GITHUB_PATH"
+    fi
+    "$COMPILER" --version
+    "$cxx" --version
+    echo "CCACHE_DIR=$RUNNER_TEMP/aria2-ccache" >> "$GITHUB_ENV"
+    ;;
+  configure)
+    if [[ $RUNNER_OS == macOS ]]; then
+      openssl_prefix=$(brew --prefix openssl@3)
+      export PKG_CONFIG_PATH="$openssl_prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+      flags+=(--without-appletls --disable-nls)
+    fi
+    export CC="ccache $COMPILER" CXX="ccache $cxx"
+    export CFLAGS="-O1 -g1" CXXFLAGS="-O1 -g1"
+    if ! "$mac_gnu"; then
+      pkg-config --print-errors --exists 'cppunit >= 1.10.2'
+      export CPPFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+      export LDFLAGS="-fsanitize=address,undefined"
+    fi
+    autoreconf -i
+    ./configure --with-sqlite3 --with-libcares "${flags[@]}"
+    ;;
+  build)
+    jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+    if "$mac_gnu"; then
+      make -j"$jobs" all
+    else
+      make -j"$jobs" check
+      # A missing optional test dependency must not silently pass CI.
+      test -s test/aria2c.log
+    fi
+    ;;
+  *) echo "Expected setup, configure or build" >&2; exit 1 ;;
+esac
