@@ -1,108 +1,85 @@
 name: ci
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Keep scheduled/manual coverage independent of new commits to main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, macos-26]
-        compiler: [gcc, clang]
-        crypto: [openssl, gnutls]
-        bittorrent: [with-bt, without-bt]
-        exclude:
-        - os: macos-26
-          crypto: gnutls
-        - crypto: openssl
-          bittorrent: without-bt
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      native: ${{ steps.matrix.outputs.native }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        sparse-checkout: scripts/ci
+    - name: Select native builds
+      id: matrix
+      run: |
+        # Each tier extends the previous one. Keep native macOS on every PR
+        # without depending on ARM64 capacity until the main or merge queue run.
+        rows=$(jq -ce --arg event "$GITHUB_EVENT_NAME" '
+          if ([.pr, .main, .nightly] | all(type == "array" and length > 0)) then
+            if $event == "pull_request" then .pr
+            elif $event == "push" or $event == "merge_group" then .pr + .main
+            elif $event == "schedule" or $event == "workflow_dispatch" then .pr + .main + .nightly
+            else error("unknown CI event") end
+          else error("missing native build tier") end
+          | select((unique | length) == length)
+        ' scripts/ci/native-matrix.json)
+        echo "native=$rows" >> "$GITHUB_OUTPUT"
 
+  build:
+    needs: plan
+    name: build (${{ matrix.os }}, ${{ matrix.compiler }}, ${{ matrix.crypto }}, ${{ matrix.bittorrent }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.native) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      COMPILER: ${{ matrix.compiler }}
+      TLS_BACKEND: ${{ matrix.crypto }}
+      BT_MODE: ${{ matrix.bittorrent }}
+      CCACHE_MAXSIZE: 256M
+      CCACHE_COMPILERCHECK: content
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - name: Linux setup
-      if: runner.os == 'Linux'
-      run: |
-        sudo apt-get update
-        sudo apt-get install \
-          g++-12 \
-          clang-18 \
-          autoconf \
-          automake \
-          autotools-dev \
-          autopoint \
-          libtool \
-          pkg-config \
-          openssl \
-          libssl-dev \
-          libgnutls28-dev \
-          libc-ares-dev \
-          zlib1g-dev \
-          libsqlite3-dev \
-          libssh2-1-dev \
-          libcppunit-dev
-    - name: MacOS setup
-      if: runner.os == 'macOS'
-      run: |
-        brew install cppunit gettext openssl@3 libssh2 c-ares sqlite3 \
-          autoconf automake pkg-config libtool
-    - name: Setup clang (Linux)
-      if: runner.os == 'Linux' && matrix.compiler == 'clang'
-      run: |
-        echo 'CC=clang-18' >> $GITHUB_ENV
-        echo 'CXX=clang++-18' >> $GITHUB_ENV
-    - name: Setup clang (MacOS)
-      if: runner.os == 'macOS' && matrix.compiler == 'clang'
-      run: |
-        echo 'CC=clang' >> $GITHUB_ENV
-        echo 'CXX=clang++' >> $GITHUB_ENV
-    - name: Setup gcc (Linux)
-      if: runner.os == 'Linux' && matrix.compiler == 'gcc'
-      run: |
-        echo 'CC=gcc-12' >> $GITHUB_ENV
-        echo 'CXX=g++-12' >> $GITHUB_ENV
-    - name: Setup gcc (MacOS)
-      if: runner.os == 'macOS' && matrix.compiler == 'gcc'
-      run: |
-        echo 'CC=gcc' >> $GITHUB_ENV
-        echo 'CXX=g++' >> $GITHUB_ENV
-    - name: Libtool
-      run: |
-        autoreconf -i
-    - name: Setup compiler flags
-      run: |
-        asanflags="-fsanitize=address,undefined -fno-sanitize-recover=undefined"
-
-        CPPFLAGS="$asanflags -g3"
-        LDFLAGS="$asanflags"
-
-        echo 'CPPFLAGS='"$CPPFLAGS" >> $GITHUB_ENV
-        echo 'LDFLAGS='"$LDFLAGS" >> $GITHUB_ENV
-    - name: Disable BitTorrent
-      if: matrix.bittorrent == 'without-bt'
-      run: |
-        FEATURE_FLAGS="$FEATURE_FLAGS --disable-bittorrent"
-
-        echo 'FEATURE_FLAGS='"$FEATURE_FLAGS" >> $GITHUB_ENV
-    - name: Configure autotools (Linux, gnutls)
-      if: runner.os == 'Linux' && matrix.crypto == 'gnutls'
-      run: |
-        ./configure --with-gnutls --without-openssl $FEATURE_FLAGS
-    - name: Configure autotools (Linux, openssl)
-      if: runner.os == 'Linux' && matrix.crypto == 'openssl'
-      run: |
-        ./configure --without-gnutls --with-openssl $FEATURE_FLAGS
-    - name: Configure autotools (macOS)
-      if: runner.os == 'macOS'
-      run: |
-        # Match the release's OpenSSL 3 ABI rather than Homebrew's moving default.
-        export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-        ./configure \
-          --with-openssl --without-gnutls --without-appletls \
-          --disable-nls
+      with:
+        persist-credentials: false
+    - name: Install native dependencies
+      id: deps
+      run: bash scripts/ci/native-build.sh setup
+    - name: Restore compiler cache
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ${{ runner.temp }}/aria2-ccache
+        key: native-v1-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.crypto }}-${{ matrix.bittorrent }}-${{ github.sha }}
+        restore-keys: |
+          native-v1-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.crypto }}-${{ matrix.bittorrent }}-
+    - name: Configure native build
+      run: bash scripts/ci/native-build.sh configure
     - name: Build aria2
-      run: |
-        make -j"$(nproc 2> /dev/null || sysctl -n hw.ncpu)" check
+      run: bash scripts/ci/native-build.sh build
+    - name: Report compiler cache usage
+      if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+      run: ccache --show-stats
     - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: 24
@@ -159,6 +136,8 @@ jobs:
         - { host: aarch64-w64-mingw32, asset_arch: arm64 }
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
     - name: Build release-equivalent OpenSSL binary
       run: |
         docker build \
@@ -190,6 +169,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
     - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: 24
@@ -274,6 +255,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       if: ${{ !cancelled() }}
       with:
+        persist-credentials: false
         repository: agalwood/Motrix
         ref: 122bf3b244bd3298bcd46423d37c7fb72cd7ea80
         path: Motrix
@@ -318,12 +300,16 @@ jobs:
         if-no-files-found: error
 
   ci-required:
-    needs: [build, windows-release-build, windows-ws-contract]
+    needs: [plan, build, windows-release-build, windows-ws-contract]
     if: always()
     runs-on: ubuntu-24.04
     steps:
     - name: Fail if any required job failed
       run: |
+        if [ "${{ needs.plan.result }}" != "success" ]; then
+          echo "native plan result: ${{ needs.plan.result }}"
+          exit 1
+        fi
         if [ "${{ needs.build.result }}" != "success" ]; then
           echo "matrix result: ${{ needs.build.result }}"
           exit 1

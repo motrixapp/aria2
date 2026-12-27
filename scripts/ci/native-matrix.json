@@ -1,0 +1,24 @@
+{
+  "pr": [
+    { "os": "ubuntu-26.04", "compiler": "gcc-15", "crypto": "openssl", "bittorrent": "with-bt" },
+    { "os": "ubuntu-26.04", "compiler": "clang-22", "crypto": "gnutls", "bittorrent": "with-bt" },
+    { "os": "ubuntu-24.04", "compiler": "clang-18", "crypto": "gnutls", "bittorrent": "without-bt" },
+    { "os": "macos-26-intel", "compiler": "clang", "crypto": "openssl", "bittorrent": "with-bt" }
+  ],
+  "main": [
+    { "os": "ubuntu-26.04-arm", "compiler": "gcc-15", "crypto": "openssl", "bittorrent": "with-bt" },
+    { "os": "ubuntu-26.04", "compiler": "clang-22", "crypto": "openssl", "bittorrent": "with-bt" },
+    { "os": "ubuntu-24.04", "compiler": "gcc-12", "crypto": "openssl", "bittorrent": "with-bt" },
+    { "os": "ubuntu-24.04", "compiler": "gcc-12", "crypto": "gnutls", "bittorrent": "with-bt" },
+    { "os": "macos-26", "compiler": "clang", "crypto": "openssl", "bittorrent": "with-bt" }
+  ],
+  "nightly": [
+    { "os": "ubuntu-26.04", "compiler": "gcc-15", "crypto": "gnutls", "bittorrent": "with-bt" },
+    { "os": "ubuntu-26.04", "compiler": "gcc-15", "crypto": "gnutls", "bittorrent": "without-bt" },
+    { "os": "ubuntu-26.04", "compiler": "clang-22", "crypto": "gnutls", "bittorrent": "without-bt" },
+    { "os": "ubuntu-24.04", "compiler": "gcc-12", "crypto": "gnutls", "bittorrent": "without-bt" },
+    { "os": "ubuntu-24.04", "compiler": "clang-18", "crypto": "openssl", "bittorrent": "with-bt" },
+    { "os": "ubuntu-24.04", "compiler": "clang-18", "crypto": "gnutls", "bittorrent": "with-bt" },
+    { "os": "macos-26-intel", "compiler": "gcc-15", "crypto": "openssl", "bittorrent": "with-bt" }
+  ]
+}
