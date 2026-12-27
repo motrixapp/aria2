@@ -141,6 +141,9 @@ public:
    */
   bool isRangeSatisfied(const Range& range) const;
 
+  // A retry of an unknown-length GET can have a segment but no Range.
+  bool isUnrangedRestart() const;
+
   const std::shared_ptr<Request>& getRequest() const { return request_; }
 
   int64_t getStartByte() const;
