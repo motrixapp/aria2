@@ -7,6 +7,7 @@
 #include "TestUtil.h"
 #include "prefs.h"
 #include "PiecedSegment.h"
+#include "GrowSegment.h"
 #include "Piece.h"
 #include "Request.h"
 #include "HttpHeader.h"
@@ -52,6 +53,7 @@ class HttpResponseTest : public CppUnit::TestFixture {
   CPPUNIT_TEST(testValidateResponse_rejectsTransferEncodedRange);
   CPPUNIT_TEST(testValidateResponse_rejectsTransferEncoded200ForSegment);
   CPPUNIT_TEST(testValidateResponse_allowsTransferEncoded206WithoutSegment);
+  CPPUNIT_TEST(testValidateResponse_chunkedRestart);
   CPPUNIT_TEST(testValidateResponse_withIfModifiedSince);
   CPPUNIT_TEST(testProcessRedirect);
   CPPUNIT_TEST(testRetrieveCookie);
@@ -88,6 +90,7 @@ public:
   void testValidateResponse_rejectsTransferEncodedRange();
   void testValidateResponse_rejectsTransferEncoded200ForSegment();
   void testValidateResponse_allowsTransferEncoded206WithoutSegment();
+  void testValidateResponse_chunkedRestart();
   void testValidateResponse_withIfModifiedSince();
   void testProcessRedirect();
   void testRetrieveCookie();
@@ -525,6 +528,30 @@ void HttpResponseTest::testValidateResponse_rejectsTransferEncoded200ForSegment(
   httpResponse.getHttpHeader()->put(HttpHeader::TRANSFER_ENCODING, "chunked");
 
   CPPUNIT_ASSERT_THROW(httpResponse.validateResponse(), Exception);
+}
+
+void HttpResponseTest::testValidateResponse_chunkedRestart()
+{
+  HttpResponse response;
+  response.setHttpHeader(make_unique<HttpHeader>());
+  response.getHttpHeader()->put(HttpHeader::TRANSFER_ENCODING, "chunked");
+  response.getHttpHeader()->setStatusCode(200);
+  auto req = make_unique<HttpRequest>();
+  auto segment = std::make_shared<GrowSegment>(std::make_shared<Piece>());
+  req->setSegment(segment);
+  req->setFileEntry(std::make_shared<FileEntry>("file", 0, 0));
+  req->setRequest(std::make_shared<Request>());
+  response.setHttpRequest(std::move(req));
+
+  response.validateResponse();
+  response.getHttpHeader()->setStatusCode(206);
+  CPPUNIT_ASSERT_THROW(response.validateResponse(), Exception);
+  response.getHttpHeader()->setStatusCode(200);
+  response.getHttpRequest()->addHeader("rAnGe: bytes=0-65535");
+  CPPUNIT_ASSERT_THROW(response.validateResponse(), Exception);
+  response.getHttpRequest()->clearHeader();
+  segment->updateWrittenLength(42);
+  CPPUNIT_ASSERT_THROW(response.validateResponse(), Exception);
 }
 
 void HttpResponseTest::testValidateResponse_allowsTransferEncoded206WithoutSegment()

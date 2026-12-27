@@ -119,6 +119,16 @@ Range HttpRequest::getRange() const
   return Range(getStartByte(), getEndByte(), fileEntry_->getLength());
 }
 
+bool HttpRequest::isUnrangedRestart() const
+{
+  return segment_ && segment_->getLength() == 0 && getEntityLength() == 0 &&
+         getStartByte() == 0 && getEndByte() == 0 &&
+         std::none_of(headers_.begin(), headers_.end(),
+                      [](const std::string& header) {
+                        return util::istartsWith(header, "Range:");
+                      });
+}
+
 bool HttpRequest::isRangeSatisfied(const Range& range) const
 {
   if (!segment_) {

@@ -89,13 +89,11 @@ void HttpResponse::validateResponse() const
             error_code::CANNOT_RESUME);
       }
     }
-    else if (httpRequest_->getSegment()) {
-      // A transfer-encoded response with no Content-Range gives us no way to
-      // place the bytes at the requested offset, regardless of whether the
-      // server labels it 200 or 206. A genuinely ranged request must fail
-      // rather than corrupt the file (upstream #886/#1115/#2061). Guard on
-      // getSegment(): a segment-less initial request never sent a Range
-      // header and remains a compatible unknown-length download.
+    else if (httpRequest_->getSegment() &&
+             !(statusCode == 200 && httpRequest_->isUnrangedRestart())) {
+      // A retry can own a zero-length GrowSegment. No Range was sent and
+      // HttpResponseCommand truncates the previous partial before writing.
+      // Keep rejecting unverifiable partial responses and real resumes.
       auto responseRange = httpHeader_->getRange();
       throw DL_ABORT_EX2(
           fmt(EX_INVALID_RANGE_HEADER, httpRequest_->getStartByte(),
