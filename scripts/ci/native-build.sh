@@ -27,6 +27,22 @@ case "$BT_MODE" in
   *) echo "Unknown BitTorrent mode: $BT_MODE" >&2; exit 1 ;;
 esac
 
+install_macos_ccache() {
+  # The upstream universal archive also covers Intel hosts where Homebrew
+  # may fall back to compiling ccache and its dependencies from source.
+  local version=4.14.4
+  local digest=de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+  local archive="$RUNNER_TEMP/ccache-darwin.tar.gz" bin="$RUNNER_TEMP/ccache-bin"
+  curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 90 \
+    "https://github.com/ccache/ccache/releases/download/v$version/ccache-$version-darwin.tar.gz" \
+    -o "$archive"
+  echo "$digest  $archive" | shasum -a 256 -c -
+  mkdir -p "$bin"
+  tar -xzf "$archive" -C "$bin" --strip-components=1 "ccache-$version-darwin/ccache"
+  "$bin/ccache" --version
+  echo "$bin" >> "$GITHUB_PATH"
+}
+
 case "$1" in
   setup)
     if [[ $RUNNER_OS == Linux ]]; then
@@ -50,13 +66,28 @@ case "$1" in
       sudo apt-get -o Acquire::Retries=3 update
       sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${packages[@]}"
     else
-      packages=(gettext openssl@3 libssh2 c-ares sqlite3 autoconf automake pkg-config libtool ccache)
+      prefix=$(brew --prefix)
+      packages=(gettext openssl@3 libssh2 c-ares sqlite autoconf automake pkgconf libtool)
       if ! "$mac_gnu"; then
         packages+=(cppunit)
       fi
-      HOMEBREW_NO_AUTO_UPDATE=1 brew install "${packages[@]}"
-      brew_gettext=$(brew --prefix gettext)
-      echo "$brew_gettext/bin" >> "$GITHUB_PATH"
+      # With Sphinx installed, make check generates the Russian man page
+      # using GNU sed's single-line insert syntax.
+      if command -v sphinx-build >/dev/null; then
+        packages+=(gnu-sed)
+        echo "$prefix/opt/gnu-sed/libexec/gnubin" >> "$GITHUB_PATH"
+      fi
+      missing=()
+      for package in "${packages[@]}"; do
+        if [[ ! -d $prefix/opt/$package ]]; then
+          missing+=("$package")
+        fi
+      done
+      if (( ${#missing[@]} )); then
+        HOMEBREW_NO_AUTO_UPDATE=1 brew install "${missing[@]}"
+      fi
+      echo "$prefix/opt/gettext/bin" >> "$GITHUB_PATH"
+      install_macos_ccache
     fi
     "$COMPILER" --version
     "$cxx" --version
