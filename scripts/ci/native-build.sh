@@ -94,6 +94,9 @@ case "$1" in
     echo "CCACHE_DIR=$RUNNER_TEMP/aria2-ccache" >> "$GITHUB_ENV"
     ;;
   configure)
+    # The restored directory includes earlier jobs' counters. Report only
+    # this job's requests, keeping the cached objects intact.
+    ccache --zero-stats
     if [[ $RUNNER_OS == macOS ]]; then
       openssl_prefix=$(brew --prefix openssl@3)
       export PKG_CONFIG_PATH="$openssl_prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
